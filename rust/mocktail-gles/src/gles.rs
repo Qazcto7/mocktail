@@ -4,8 +4,77 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+
+/// Zero-dependency non-cryptographic FxHash for hot GL uniform-location lookups.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.add_word(chunk);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            self.add_word(chunk);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add_word(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+type FxBuildHasher = BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+#[inline]
+fn uniform_set_base(program: GLuint, location: GLint, set_mask: usize) -> usize {
+    let h = program
+        .wrapping_mul(0x9E37_79B1)
+        ^ (location as u32).wrapping_mul(0x85EB_CA6B);
+    (((h ^ (h >> 16)) as usize) & set_mask) * 2
+}
+
+#[inline]
+fn tex_param_set_base(target: GLenum, texture: GLuint, pname: GLenum, set_mask: usize) -> usize {
+    let h = texture.wrapping_mul(0x9E37_79B1) ^ pname.wrapping_mul(0x85EB_CA6B) ^ target;
+    (((h ^ (h >> 16)) as usize) & set_mask) * 2
+}
 
 use crate::dl::{
     dlsym_cstr, dlsym_default, env_flag_enabled, env_flag_enabled_default_true,
@@ -40,6 +109,9 @@ pub const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 pub const GL_MAX_VIEWPORT_DIMS: GLenum = 0x0D3A;
 pub const GL_VIEWPORT: GLenum = 0x0BA2;
 pub const GL_SCISSOR_BOX: GLenum = 0x0C10;
+pub const GL_UNPACK_ROW_LENGTH: GLenum = 0x0CF2;
+pub const GL_UNPACK_SKIP_ROWS: GLenum = 0x0CF3;
+pub const GL_UNPACK_SKIP_PIXELS: GLenum = 0x0CF4;
 pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 pub const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
 pub const GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: GLenum = 0x8B4D;
@@ -246,14 +318,21 @@ pub struct GlStateCache {
     pub polygon_offset_bits: Option<(u32, u32)>,
     pub depth_mask: Option<bool>,
     pub depth_func: Option<GLenum>,
+    pub depth_range_bits: Option<(u32, u32)>,
+    pub line_width_bits: Option<u32>,
     pub color_mask: Option<[bool; 4]>,
     pub blend_func: Option<(GLenum, GLenum, GLenum, GLenum)>,
+    pub blend_equation: Option<(GLenum, GLenum)>,
+    pub blend_color_bits: Option<[u32; 4]>,
     pub cull_face: Option<GLenum>,
     pub front_face: Option<GLenum>,
     pub stencil_func: Option<(GLenum, GLint, GLuint)>,
     pub stencil_mask: Option<GLuint>,
     pub stencil_op: Option<(GLenum, GLenum, GLenum)>,
     pub unpack_alignment: Option<GLint>,
+    pub unpack_row_length: Option<GLint>,
+    pub unpack_skip_rows: Option<GLint>,
+    pub unpack_skip_pixels: Option<GLint>,
     pub pack_alignment: Option<GLint>,
     pub attrib_known: u16,
     pub attrib_enabled: u16,
@@ -263,20 +342,20 @@ pub struct GlStateCache {
     pub cap_enabled: u32,
     pub samplers: [Option<GLuint>; MAX_TEX_UNITS],
     uniform1i_slots: [Option<CachedUniform1i>; MAX_CACHED_UNIFORM1I_SLOTS],
-    uniform1i_cursor: usize,
+    uniform1i_victim: u32,
     uniform1f_slots: [Option<CachedUniform1f>; MAX_CACHED_UNIFORM1F_SLOTS],
-    uniform1f_cursor: usize,
+    uniform1f_victim: u32,
     uniform2f_slots: [Option<CachedUniform2f>; MAX_CACHED_UNIFORM2F_SLOTS],
-    uniform2f_cursor: usize,
+    uniform2f_victim: u32,
     uniform3f_slots: [Option<CachedUniform3f>; MAX_CACHED_UNIFORM3F_SLOTS],
-    uniform3f_cursor: usize,
+    uniform3f_victim: u32,
     uniform4f_slots: [Option<CachedUniform4f>; MAX_CACHED_UNIFORM4F_SLOTS],
-    uniform4f_cursor: usize,
+    uniform4f_victim: u32,
     uniform_mat4_slots: [Option<CachedUniformMat4>; MAX_CACHED_UNIFORM_MAT4_SLOTS],
-    uniform_mat4_cursor: usize,
+    uniform_mat4_victim: u16,
     tex_param_slots: [Option<CachedTexParam>; MAX_CACHED_TEX_PARAM_SLOTS],
-    tex_param_cursor: usize,
-    uniform_locs: HashMap<GLuint, HashMap<String, GLint>>,
+    tex_param_victim: u32,
+    uniform_locs: FxHashMap<GLuint, FxHashMap<String, GLint>>,
     uniform_loc_entries: usize,
 }
 
@@ -311,14 +390,21 @@ impl Default for GlStateCache {
             polygon_offset_bits: None,
             depth_mask: None,
             depth_func: None,
+            depth_range_bits: None,
+            line_width_bits: None,
             color_mask: None,
             blend_func: None,
+            blend_equation: None,
+            blend_color_bits: None,
             cull_face: None,
             front_face: None,
             stencil_func: None,
             stencil_mask: None,
             stencil_op: None,
             unpack_alignment: None,
+            unpack_row_length: None,
+            unpack_skip_rows: None,
+            unpack_skip_pixels: None,
             pack_alignment: None,
             attrib_known: 0,
             attrib_enabled: 0,
@@ -328,20 +414,20 @@ impl Default for GlStateCache {
             cap_enabled: 0,
             samplers: [None; MAX_TEX_UNITS],
             uniform1i_slots: [None; MAX_CACHED_UNIFORM1I_SLOTS],
-            uniform1i_cursor: 0,
+            uniform1i_victim: 0,
             uniform1f_slots: [None; MAX_CACHED_UNIFORM1F_SLOTS],
-            uniform1f_cursor: 0,
+            uniform1f_victim: 0,
             uniform2f_slots: [None; MAX_CACHED_UNIFORM2F_SLOTS],
-            uniform2f_cursor: 0,
+            uniform2f_victim: 0,
             uniform3f_slots: [None; MAX_CACHED_UNIFORM3F_SLOTS],
-            uniform3f_cursor: 0,
+            uniform3f_victim: 0,
             uniform4f_slots: [None; MAX_CACHED_UNIFORM4F_SLOTS],
-            uniform4f_cursor: 0,
+            uniform4f_victim: 0,
             uniform_mat4_slots: [None; MAX_CACHED_UNIFORM_MAT4_SLOTS],
-            uniform_mat4_cursor: 0,
+            uniform_mat4_victim: 0,
             tex_param_slots: [None; MAX_CACHED_TEX_PARAM_SLOTS],
-            tex_param_cursor: 0,
-            uniform_locs: HashMap::new(),
+            tex_param_victim: 0,
+            uniform_locs: FxHashMap::default(),
             uniform_loc_entries: 0,
         }
     }
@@ -611,6 +697,56 @@ impl GlStateCache {
         true
     }
 
+    pub fn should_set_blend_equation(&mut self, mode: GLenum) -> bool {
+        self.should_set_blend_equation_separate(mode, mode)
+    }
+
+    pub fn should_set_blend_equation_separate(
+        &mut self,
+        mode_rgb: GLenum,
+        mode_alpha: GLenum,
+    ) -> bool {
+        let next = (mode_rgb, mode_alpha);
+        if self.blend_equation == Some(next) {
+            return false;
+        }
+        self.blend_equation = Some(next);
+        true
+    }
+
+    pub fn should_set_blend_color(
+        &mut self,
+        r: GLfloat,
+        g: GLfloat,
+        b: GLfloat,
+        a: GLfloat,
+    ) -> bool {
+        let next = [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()];
+        if self.blend_color_bits == Some(next) {
+            return false;
+        }
+        self.blend_color_bits = Some(next);
+        true
+    }
+
+    pub fn should_set_depth_rangef(&mut self, n: GLfloat, f: GLfloat) -> bool {
+        let next = (n.to_bits(), f.to_bits());
+        if self.depth_range_bits == Some(next) {
+            return false;
+        }
+        self.depth_range_bits = Some(next);
+        true
+    }
+
+    pub fn should_set_line_width(&mut self, width: GLfloat) -> bool {
+        let bits = width.to_bits();
+        if self.line_width_bits == Some(bits) {
+            return false;
+        }
+        self.line_width_bits = Some(bits);
+        true
+    }
+
     pub fn should_set_depth_mask(&mut self, flag: GLboolean) -> bool {
         let b = flag != 0;
         if self.depth_mask == Some(b) {
@@ -717,6 +853,9 @@ impl GlStateCache {
     pub fn should_set_pixel_storei(&mut self, pname: GLenum, param: GLint) -> bool {
         let slot = match pname {
             GL_UNPACK_ALIGNMENT => &mut self.unpack_alignment,
+            GL_UNPACK_ROW_LENGTH => &mut self.unpack_row_length,
+            GL_UNPACK_SKIP_ROWS => &mut self.unpack_skip_rows,
+            GL_UNPACK_SKIP_PIXELS => &mut self.unpack_skip_pixels,
             GL_PACK_ALIGNMENT => &mut self.pack_alignment,
             _ => return true,
         };
@@ -960,8 +1099,9 @@ impl GlStateCache {
         if program == 0 || location < 0 {
             return true;
         }
-        for slot in self.uniform1i_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = uniform_set_base(program, location, (MAX_CACHED_UNIFORM1I_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.uniform1i_slots[base + offset].as_mut() {
                 if entry.program == program && entry.location == location {
                     if entry.value == v0 {
                         return false;
@@ -971,12 +1111,21 @@ impl GlStateCache {
                 }
             }
         }
-        self.uniform1i_slots[self.uniform1i_cursor] = Some(CachedUniform1i {
+        let slot = if self.uniform1i_slots[base].is_none() {
+            base
+        } else if self.uniform1i_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u32 << (base >> 1);
+            let way = usize::from((self.uniform1i_victim & bit) != 0);
+            self.uniform1i_victim ^= bit;
+            base + way
+        };
+        self.uniform1i_slots[slot] = Some(CachedUniform1i {
             program,
             location,
             value: v0,
         });
-        self.uniform1i_cursor = (self.uniform1i_cursor + 1) % MAX_CACHED_UNIFORM1I_SLOTS;
         true
     }
 
@@ -988,8 +1137,9 @@ impl GlStateCache {
             return true;
         }
         let bits = v0.to_bits();
-        for slot in self.uniform1f_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = uniform_set_base(program, location, (MAX_CACHED_UNIFORM1F_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.uniform1f_slots[base + offset].as_mut() {
                 if entry.program == program && entry.location == location {
                     if entry.bits == bits {
                         return false;
@@ -999,12 +1149,21 @@ impl GlStateCache {
                 }
             }
         }
-        self.uniform1f_slots[self.uniform1f_cursor] = Some(CachedUniform1f {
+        let slot = if self.uniform1f_slots[base].is_none() {
+            base
+        } else if self.uniform1f_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u32 << (base >> 1);
+            let way = usize::from((self.uniform1f_victim & bit) != 0);
+            self.uniform1f_victim ^= bit;
+            base + way
+        };
+        self.uniform1f_slots[slot] = Some(CachedUniform1f {
             program,
             location,
             bits,
         });
-        self.uniform1f_cursor = (self.uniform1f_cursor + 1) % MAX_CACHED_UNIFORM1F_SLOTS;
         true
     }
 
@@ -1023,8 +1182,9 @@ impl GlStateCache {
             return true;
         }
         let bits = [v0.to_bits(), v1.to_bits(), v2.to_bits(), v3.to_bits()];
-        for slot in self.uniform4f_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = uniform_set_base(program, location, (MAX_CACHED_UNIFORM4F_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.uniform4f_slots[base + offset].as_mut() {
                 if entry.program == program && entry.location == location {
                     if entry.bits == bits {
                         return false;
@@ -1034,12 +1194,21 @@ impl GlStateCache {
                 }
             }
         }
-        self.uniform4f_slots[self.uniform4f_cursor] = Some(CachedUniform4f {
+        let slot = if self.uniform4f_slots[base].is_none() {
+            base
+        } else if self.uniform4f_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u32 << (base >> 1);
+            let way = usize::from((self.uniform4f_victim & bit) != 0);
+            self.uniform4f_victim ^= bit;
+            base + way
+        };
+        self.uniform4f_slots[slot] = Some(CachedUniform4f {
             program,
             location,
             bits,
         });
-        self.uniform4f_cursor = (self.uniform4f_cursor + 1) % MAX_CACHED_UNIFORM4F_SLOTS;
         true
     }
 
@@ -1051,8 +1220,9 @@ impl GlStateCache {
             return true;
         }
         let bits = [v0.to_bits(), v1.to_bits()];
-        for slot in self.uniform2f_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = uniform_set_base(program, location, (MAX_CACHED_UNIFORM2F_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.uniform2f_slots[base + offset].as_mut() {
                 if entry.program == program && entry.location == location {
                     if entry.bits == bits {
                         return false;
@@ -1062,12 +1232,21 @@ impl GlStateCache {
                 }
             }
         }
-        self.uniform2f_slots[self.uniform2f_cursor] = Some(CachedUniform2f {
+        let slot = if self.uniform2f_slots[base].is_none() {
+            base
+        } else if self.uniform2f_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u32 << (base >> 1);
+            let way = usize::from((self.uniform2f_victim & bit) != 0);
+            self.uniform2f_victim ^= bit;
+            base + way
+        };
+        self.uniform2f_slots[slot] = Some(CachedUniform2f {
             program,
             location,
             bits,
         });
-        self.uniform2f_cursor = (self.uniform2f_cursor + 1) % MAX_CACHED_UNIFORM2F_SLOTS;
         true
     }
 
@@ -1085,8 +1264,9 @@ impl GlStateCache {
             return true;
         }
         let bits = [v0.to_bits(), v1.to_bits(), v2.to_bits()];
-        for slot in self.uniform3f_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = uniform_set_base(program, location, (MAX_CACHED_UNIFORM3F_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.uniform3f_slots[base + offset].as_mut() {
                 if entry.program == program && entry.location == location {
                     if entry.bits == bits {
                         return false;
@@ -1096,12 +1276,21 @@ impl GlStateCache {
                 }
             }
         }
-        self.uniform3f_slots[self.uniform3f_cursor] = Some(CachedUniform3f {
+        let slot = if self.uniform3f_slots[base].is_none() {
+            base
+        } else if self.uniform3f_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u32 << (base >> 1);
+            let way = usize::from((self.uniform3f_victim & bit) != 0);
+            self.uniform3f_victim ^= bit;
+            base + way
+        };
+        self.uniform3f_slots[slot] = Some(CachedUniform3f {
             program,
             location,
             bits,
         });
-        self.uniform3f_cursor = (self.uniform3f_cursor + 1) % MAX_CACHED_UNIFORM3F_SLOTS;
         true
     }
 
@@ -1133,8 +1322,9 @@ impl GlStateCache {
         for (dst, &src) in bits.iter_mut().zip(floats.iter()) {
             *dst = src.to_bits();
         }
-        for slot in self.uniform_mat4_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = uniform_set_base(program, location, (MAX_CACHED_UNIFORM_MAT4_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.uniform_mat4_slots[base + offset].as_mut() {
                 if entry.program == program && entry.location == location {
                     if entry.bits == bits {
                         return false;
@@ -1144,12 +1334,21 @@ impl GlStateCache {
                 }
             }
         }
-        self.uniform_mat4_slots[self.uniform_mat4_cursor] = Some(CachedUniformMat4 {
+        let slot = if self.uniform_mat4_slots[base].is_none() {
+            base
+        } else if self.uniform_mat4_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u16 << (base >> 1);
+            let way = usize::from((self.uniform_mat4_victim & bit) != 0);
+            self.uniform_mat4_victim ^= bit;
+            base + way
+        };
+        self.uniform_mat4_slots[slot] = Some(CachedUniformMat4 {
             program,
             location,
             bits,
         });
-        self.uniform_mat4_cursor = (self.uniform_mat4_cursor + 1) % MAX_CACHED_UNIFORM_MAT4_SLOTS;
         true
     }
 
@@ -1300,8 +1499,9 @@ impl GlStateCache {
         if texture == 0 {
             return true;
         }
-        for slot in self.tex_param_slots.iter_mut() {
-            if let Some(entry) = slot {
+        let base = tex_param_set_base(target, texture, pname, (MAX_CACHED_TEX_PARAM_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.tex_param_slots[base + offset].as_mut() {
                 if entry.target == target && entry.texture == texture && entry.pname == pname {
                     if entry.value == param {
                         return false;
@@ -1311,13 +1511,22 @@ impl GlStateCache {
                 }
             }
         }
-        self.tex_param_slots[self.tex_param_cursor] = Some(CachedTexParam {
+        let slot = if self.tex_param_slots[base].is_none() {
+            base
+        } else if self.tex_param_slots[base + 1].is_none() {
+            base + 1
+        } else {
+            let bit = 1u32 << (base >> 1);
+            let way = usize::from((self.tex_param_victim & bit) != 0);
+            self.tex_param_victim ^= bit;
+            base + way
+        };
+        self.tex_param_slots[slot] = Some(CachedTexParam {
             target,
             texture,
             pname,
             value: param,
         });
-        self.tex_param_cursor = (self.tex_param_cursor + 1) % MAX_CACHED_TEX_PARAM_SLOTS;
         true
     }
 
@@ -1328,10 +1537,11 @@ impl GlStateCache {
         if texture == 0 {
             return;
         }
-        for slot in self.tex_param_slots.iter_mut() {
-            if let Some(entry) = *slot {
+        let base = tex_param_set_base(target, texture, pname, (MAX_CACHED_TEX_PARAM_SLOTS / 2) - 1);
+        for offset in 0..2 {
+            if let Some(entry) = self.tex_param_slots[base + offset] {
                 if entry.target == target && entry.texture == texture && entry.pname == pname {
-                    *slot = None;
+                    self.tex_param_slots[base + offset] = None;
                 }
             }
         }
@@ -1367,6 +1577,7 @@ impl GlStateCache {
 
 struct GlThreadState {
     ctx_id: usize,
+    host_fast_active: bool,
     epoch: u64,
     cache: GlStateCache,
     last_stub_error: GLenum,
@@ -1377,6 +1588,7 @@ impl Default for GlThreadState {
     fn default() -> Self {
         Self {
             ctx_id: 0,
+            host_fast_active: false,
             epoch: 0,
             cache: GlStateCache::default(),
             last_stub_error: GL_NO_ERROR,
@@ -1390,6 +1602,7 @@ static STUB_NEXT_OBJECT: AtomicUsize = AtomicUsize::new(1);
 static DUMP_REGISTERED: AtomicBool = AtomicBool::new(false);
 static PENDING_MEMORY_TRIM: AtomicBool = AtomicBool::new(false);
 static TRIM_CALLBACK_REGISTERED: AtomicBool = AtomicBool::new(false);
+static SYM_EGL_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 
 pub struct GlStats {
     pub state_calls: AtomicU64,
@@ -1448,8 +1661,46 @@ fn stats_enabled() -> bool {
     enabled
 }
 
+#[inline]
 fn state_cache_enabled() -> bool {
-    env_flag_enabled_default_true("MOCKTAIL_GLES_STATE_CACHE")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled_default_true("MOCKTAIL_GLES_STATE_CACHE"))
+}
+
+#[inline]
+fn force_stub_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_GLES_FORCE_STUB"))
+}
+
+#[inline]
+fn allow_unbound_host_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_GLES_ALLOW_UNBOUND_HOST"))
+}
+
+#[inline]
+fn noop_draw_calls_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_GLES_NOOP_DRAW_CALLS"))
+}
+
+#[inline]
+fn disable_invalidate_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_GLES_DISABLE_INVALIDATE"))
+}
+
+#[inline]
+fn object_labels_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_GLES_OBJECT_LABELS"))
+}
+
+#[inline]
+fn trace_errors_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_GLES_TRACE_ERRORS"))
 }
 
 fn test_stubs_enabled() -> bool {
@@ -1457,20 +1708,35 @@ fn test_stubs_enabled() -> bool {
 }
 
 fn host_context_active() -> bool {
-    let fptr = unsafe { dlsym_default(b"mocktail_egl_context\0") };
+    if TLS_GL.with(|cell| cell.borrow().ctx_id != 0) {
+        return true;
+    }
+    let cached = SYM_EGL_CONTEXT.load(Ordering::Relaxed);
+    let fptr = if cached != 0 {
+        cached as *mut c_void
+    } else {
+        let found = unsafe { dlsym_default(b"mocktail_egl_context\0") };
+        if !found.is_null() {
+            SYM_EGL_CONTEXT.store(found as usize, Ordering::Relaxed);
+        }
+        found
+    };
     if !fptr.is_null() {
         let get_ctx: unsafe extern "C" fn() -> *mut c_void = unsafe { std::mem::transmute(fptr) };
         if !unsafe { get_ctx() }.is_null() {
             return true;
         }
     }
-    TLS_GL.with(|cell| cell.borrow().ctx_id != 0)
-        || env_flag_enabled("MOCKTAIL_GLES_ALLOW_UNBOUND_HOST")
+    allow_unbound_host_enabled()
 }
 
+#[inline]
 fn host_active() -> bool {
+    if TLS_GL.with(|cell| cell.borrow().host_fast_active) {
+        return true;
+    }
     !test_stubs_enabled()
-        && !env_flag_enabled("MOCKTAIL_GLES_FORCE_STUB")
+        && !force_stub_enabled()
         && host_context_active()
         && !host_gles_handle().is_null()
 }
@@ -1661,9 +1927,14 @@ pub extern "C" fn mocktail_gles_on_make_current(ctx: usize) {
             let _ = unsafe { register_fn(mocktail_gles_request_trim) };
         }
     }
+    let fast_active = ctx != 0
+        && !test_stubs_enabled()
+        && !force_stub_enabled()
+        && !host_gles_handle().is_null();
     TLS_GL.with(|cell| {
         let mut st = cell.borrow_mut();
         st.ctx_id = ctx;
+        st.host_fast_active = fast_active;
         st.cache.reset();
         st.epoch = GLOBAL_INVALIDATE_EPOCH.load(Ordering::Acquire);
     });
@@ -1675,6 +1946,7 @@ pub extern "C" fn mocktail_gles_on_context_destroy(ctx: usize) {
         let mut st = cell.borrow_mut();
         if st.ctx_id == ctx {
             st.ctx_id = 0;
+            st.host_fast_active = false;
             st.cache.reset();
         }
     });
@@ -1737,6 +2009,9 @@ pub extern "C" fn mocktail_gles_lookup_proc(procname: *const c_char) -> *mut c_v
         "glBindVertexArray" | "glBindVertexArrayOES" => {
             mocktail_rust_gl_bind_vertex_array as *mut c_void
         }
+        "glBlendColor" => mocktail_rust_gl_blend_color as *mut c_void,
+        "glBlendEquation" => mocktail_rust_gl_blend_equation as *mut c_void,
+        "glBlendEquationSeparate" => mocktail_rust_gl_blend_equation_separate as *mut c_void,
         "glBlendFunc" => mocktail_rust_gl_blend_func as *mut c_void,
         "glBlendFuncSeparate" => mocktail_rust_gl_blend_func_separate as *mut c_void,
         "glBlitFramebuffer" => mocktail_rust_gl_blit_framebuffer as *mut c_void,
@@ -1769,6 +2044,7 @@ pub extern "C" fn mocktail_gles_lookup_proc(procname: *const c_char) -> *mut c_v
         }
         "glDepthFunc" => mocktail_rust_gl_depth_func as *mut c_void,
         "glDepthMask" => mocktail_rust_gl_depth_mask as *mut c_void,
+        "glDepthRangef" => mocktail_rust_gl_depth_rangef as *mut c_void,
         "glDisable" => mocktail_rust_gl_disable as *mut c_void,
         "glDisableVertexAttribArray" => {
             mocktail_rust_gl_disable_vertex_attrib_array as *mut c_void
@@ -1806,6 +2082,7 @@ pub extern "C" fn mocktail_gles_lookup_proc(procname: *const c_char) -> *mut c_v
         "glGetUniformLocation" => mocktail_rust_gl_get_uniform_location as *mut c_void,
         "glInvalidateFramebuffer" => mocktail_rust_gl_invalidate_framebuffer as *mut c_void,
         "glIsEnabled" => mocktail_rust_gl_is_enabled as *mut c_void,
+        "glLineWidth" => mocktail_rust_gl_line_width as *mut c_void,
         "glLinkProgram" => mocktail_rust_gl_link_program as *mut c_void,
         "glObjectLabel" | "glObjectLabelKHR" | "glObjectLabelKHRKHR" => {
             mocktail_rust_gl_object_label as *mut c_void
@@ -1905,7 +2182,7 @@ pub extern "C" fn mocktail_rust_gl_get_error() -> GLenum {
                 if err == GL_OUT_OF_MEMORY && stats_enabled() {
                     STATS.oom_errors.fetch_add(1, Ordering::Relaxed);
                 }
-                if env_flag_enabled("MOCKTAIL_GLES_TRACE_ERRORS") {
+                if trace_errors_enabled() {
                     eprintln!("  [gles] host glGetError() -> 0x{err:04x}");
                 }
             }
@@ -3065,7 +3342,7 @@ pub extern "C" fn mocktail_rust_gl_invalidate_framebuffer(
     num_attachments: GLsizei,
     attachments: *const GLenum,
 ) {
-    if env_flag_enabled("MOCKTAIL_GLES_DISABLE_INVALIDATE") {
+    if disable_invalidate_enabled() {
         return;
     }
     if host_active() {
@@ -3089,7 +3366,7 @@ pub extern "C" fn mocktail_rust_gl_object_label(
     label: *const GLchar,
 ) {
     if host_active() {
-        if !env_flag_enabled("MOCKTAIL_GLES_OBJECT_LABELS") {
+        if !object_labels_enabled() {
             return;
         }
         if let Some(f) = host_gl!(
@@ -3118,7 +3395,7 @@ pub extern "C" fn mocktail_rust_gl_draw_arrays(
     first: GLint,
     count: GLsizei,
 ) {
-    if env_flag_enabled("MOCKTAIL_GLES_NOOP_DRAW_CALLS") {
+    if noop_draw_calls_enabled() {
         return;
     }
     if host_active() {
@@ -3141,7 +3418,7 @@ pub extern "C" fn mocktail_rust_gl_draw_elements(
     typ: GLenum,
     indices: *const c_void,
 ) {
-    if env_flag_enabled("MOCKTAIL_GLES_NOOP_DRAW_CALLS") {
+    if noop_draw_calls_enabled() {
         return;
     }
     if host_active() {
@@ -3164,7 +3441,7 @@ pub extern "C" fn mocktail_rust_gl_draw_arrays_instanced(
     count: GLsizei,
     instancecount: GLsizei,
 ) {
-    if env_flag_enabled("MOCKTAIL_GLES_NOOP_DRAW_CALLS") {
+    if noop_draw_calls_enabled() {
         return;
     }
     if host_active() {
@@ -3188,7 +3465,7 @@ pub extern "C" fn mocktail_rust_gl_draw_elements_instanced(
     indices: *const c_void,
     instancecount: GLsizei,
 ) {
-    if env_flag_enabled("MOCKTAIL_GLES_NOOP_DRAW_CALLS") {
+    if noop_draw_calls_enabled() {
         return;
     }
     if host_active() {
@@ -3636,6 +3913,88 @@ pub extern "C" fn mocktail_rust_gl_vertex_attrib_pointer(
                 unsafe extern "C" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void)
             ) {
                 unsafe { f(index, size, typ, normalized, stride, pointer) };
+            }
+        }
+        return;
+    }
+    let _ = stub_require();
+}
+
+#[no_mangle]
+pub extern "C" fn mocktail_rust_gl_blend_equation(mode: GLenum) {
+    if host_active() {
+        if with_cache_check(|c| c.should_set_blend_equation(mode)) {
+            if let Some(f) = host_gl!(FN, "glBlendEquation", unsafe extern "C" fn(GLenum)) {
+                unsafe { f(mode) };
+            }
+        }
+        return;
+    }
+    let _ = stub_require();
+}
+
+#[no_mangle]
+pub extern "C" fn mocktail_rust_gl_blend_equation_separate(
+    mode_rgb: GLenum,
+    mode_alpha: GLenum,
+) {
+    if host_active() {
+        if with_cache_check(|c| c.should_set_blend_equation_separate(mode_rgb, mode_alpha)) {
+            if let Some(f) = host_gl!(
+                FN,
+                "glBlendEquationSeparate",
+                unsafe extern "C" fn(GLenum, GLenum)
+            ) {
+                unsafe { f(mode_rgb, mode_alpha) };
+            }
+        }
+        return;
+    }
+    let _ = stub_require();
+}
+
+#[no_mangle]
+pub extern "C" fn mocktail_rust_gl_blend_color(
+    r: GLfloat,
+    g: GLfloat,
+    b: GLfloat,
+    a: GLfloat,
+) {
+    if host_active() {
+        if with_cache_check(|c| c.should_set_blend_color(r, g, b, a)) {
+            if let Some(f) = host_gl!(
+                FN,
+                "glBlendColor",
+                unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat)
+            ) {
+                unsafe { f(r, g, b, a) };
+            }
+        }
+        return;
+    }
+    let _ = stub_require();
+}
+
+#[no_mangle]
+pub extern "C" fn mocktail_rust_gl_depth_rangef(n: GLfloat, f_val: GLfloat) {
+    if host_active() {
+        if with_cache_check(|c| c.should_set_depth_rangef(n, f_val)) {
+            if let Some(f) = host_gl!(FN, "glDepthRangef", unsafe extern "C" fn(GLfloat, GLfloat))
+            {
+                unsafe { f(n, f_val) };
+            }
+        }
+        return;
+    }
+    let _ = stub_require();
+}
+
+#[no_mangle]
+pub extern "C" fn mocktail_rust_gl_line_width(width: GLfloat) {
+    if host_active() {
+        if with_cache_check(|c| c.should_set_line_width(width)) {
+            if let Some(f) = host_gl!(FN, "glLineWidth", unsafe extern "C" fn(GLfloat)) {
+                unsafe { f(width) };
             }
         }
         return;

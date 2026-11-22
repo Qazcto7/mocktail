@@ -2185,13 +2185,39 @@ pub extern "C" fn mocktail_rust_texture_override_resample_rgba(
     }
     let src = unsafe { std::slice::from_raw_parts(source, src_bytes) };
     let dst = unsafe { std::slice::from_raw_parts_mut(destination, dst_bytes) };
+    if source_width == width.saturating_mul(2) && source_height == height.saturating_mul(2) {
+        crate::simd_kernels::resample_rgba_2x2_box(
+            src,
+            source_width as usize,
+            dst,
+            width as usize,
+            height as usize,
+        );
+        return 0;
+    }
     if width % source_width == 0 && height % source_height == 0 {
         let scale_x = (width / source_width) as usize;
         let scale_y = (height / source_height) as usize;
+        let src_row_bytes = (source_width as usize) * 4;
         let row_bytes = (width as usize) * 4;
+        if scale_x == 2 {
+            for y in 0..source_height as usize {
+                let src_row = &src[y * src_row_bytes..(y + 1) * src_row_bytes];
+                let first_dst = y * scale_y * row_bytes;
+                crate::simd_kernels::upscale_rgba_2x_row(
+                    src_row,
+                    &mut dst[first_dst..first_dst + row_bytes],
+                );
+                for rep in 1..scale_y {
+                    let dst_off = first_dst + rep * row_bytes;
+                    dst.copy_within(first_dst..first_dst + row_bytes, dst_off);
+                }
+            }
+            return 0;
+        }
         let mut row = vec![0u8; row_bytes];
         for y in 0..source_height as usize {
-            let src_row_off = y * (source_width as usize) * 4;
+            let src_row_off = y * src_row_bytes;
             for x in 0..source_width as usize {
                 let px = &src[src_row_off + x * 4..src_row_off + x * 4 + 4];
                 for rep in 0..scale_x {

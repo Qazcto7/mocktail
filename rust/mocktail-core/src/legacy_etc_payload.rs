@@ -57,16 +57,12 @@ fn expand6(v: i32) -> i32 { (v << 2) | (v >> 4) }
 #[inline]
 fn expand7(v: i32) -> i32 { (v << 1) | (v >> 6) }
 
-fn decode_rgb_block(b: &[u8], punchthrough: bool, out: &mut [u8; 64]) {
+fn decode_rgb_block_u32(b: &[u8], punchthrough: bool, out: &mut [u32; 16]) {
     const K_DELTA: [i32; 8] = [0, 1, 2, 3, -4, -3, -2, -1];
     let diff_or_opaque = (b[3] & 2) != 0;
     let opaque = !punchthrough || diff_or_opaque;
-    let msb = ((b[4] as i32) << 8) | (b[5] as i32);
-    let lsb = ((b[6] as i32) << 8) | (b[7] as i32);
-
-    let index_of = |texel: usize| -> usize {
-        (((msb >> texel) & 1) << 1 | ((lsb >> texel) & 1)) as usize
-    };
+    let msb = ((b[4] as u32) << 8) | (b[5] as u32);
+    let lsb = ((b[6] as u32) << 8) | (b[7] as u32);
 
     let r_sum = ((b[0] >> 3) as i32) + K_DELTA[(b[0] & 7) as usize];
     let g_sum = ((b[1] >> 3) as i32) + K_DELTA[(b[1] & 7) as usize];
@@ -106,7 +102,8 @@ fn decode_rgb_block(b: &[u8], punchthrough: bool, out: &mut [u8; 64]) {
             ];
             let v1 = (c1[0] << 16) | (c1[1] << 8) | c1[2];
             let v2 = (c2[0] << 16) | (c2[1] << 8) | c2[2];
-            let d = ETC_DISTANCE[((b[3] & 4) | ((b[3] & 1) << 1) | (if v1 >= v2 { 1 } else { 0 })) as usize];
+            let d = ETC_DISTANCE
+                [((b[3] & 4) | ((b[3] & 1) << 1) | (if v1 >= v2 { 1 } else { 0 })) as usize];
             for c in 0..3 {
                 paint[0][c] = c1[c] + d;
                 paint[1][c] = c1[c] - d;
@@ -114,17 +111,22 @@ fn decode_rgb_block(b: &[u8], punchthrough: bool, out: &mut [u8; 64]) {
                 paint[3][c] = c2[c] - d;
             }
         }
-        for texel in 0..16 {
-            let idx = index_of(texel);
-            let o = texel * 4;
-            if !opaque && idx == 2 {
-                out[o] = 0; out[o + 1] = 0; out[o + 2] = 0; out[o + 3] = 0;
+        let mut pal = [0u32; 4];
+        for i in 0..4 {
+            pal[i] = if !opaque && i == 2 {
+                0
             } else {
-                out[o] = clamp255(paint[idx][0]);
-                out[o + 1] = clamp255(paint[idx][1]);
-                out[o + 2] = clamp255(paint[idx][2]);
-                out[o + 3] = 255;
-            }
+                u32::from_le_bytes([
+                    clamp255(paint[i][0]),
+                    clamp255(paint[i][1]),
+                    clamp255(paint[i][2]),
+                    255,
+                ])
+            };
+        }
+        for texel in 0..16 {
+            let idx = ((((msb >> texel) & 1) << 1) | ((lsb >> texel) & 1)) as usize;
+            out[texel] = pal[idx];
         }
         return;
     }
@@ -132,79 +134,133 @@ fn decode_rgb_block(b: &[u8], punchthrough: bool, out: &mut [u8; 64]) {
     if !individual && (b_sum < 0 || b_sum > 31) {
         let ro = expand6(((b[0] >> 1) & 63) as i32);
         let go = expand7((((b[0] & 1) << 6) | ((b[1] >> 1) & 63)) as i32);
-        let bo = expand6((((b[1] & 1) << 5) | (b[2] & 0x18) | ((b[2] & 3) << 1) | (b[3] >> 7)) as i32);
+        let bo = expand6(
+            (((b[1] & 1) << 5) | (b[2] & 0x18) | ((b[2] & 3) << 1) | (b[3] >> 7)) as i32,
+        );
         let rh = expand6((((b[3] & 0x7c) >> 1) | (b[3] & 1)) as i32);
         let gh = expand7((b[4] >> 1) as i32);
         let bh = expand6((((b[4] & 1) << 5) | (b[5] >> 3)) as i32);
         let rv = expand6((((b[5] & 7) << 3) | (b[6] >> 5)) as i32);
         let gv = expand7((((b[6] & 31) << 2) | (b[7] >> 6)) as i32);
         let bv = expand6((b[7] & 63) as i32);
+        let drh = rh - ro;
+        let dgh = gh - go;
+        let dbh = bh - bo;
+        let drv = rv - ro;
+        let dgv = gv - go;
+        let dbv = bv - bo;
+        let r0 = 4 * ro + 2;
+        let g0 = 4 * go + 2;
+        let b0 = 4 * bo + 2;
         for x in 0..4i32 {
+            let rx = x * drh + r0;
+            let gx = x * dgh + g0;
+            let bx_c = x * dbh + b0;
             for y in 0..4i32 {
-                let o = ((x * 4 + y) * 4) as usize;
-                out[o] = clamp255((x * (rh - ro) + y * (rv - ro) + 4 * ro + 2) >> 2);
-                out[o + 1] = clamp255((x * (gh - go) + y * (gv - go) + 4 * go + 2) >> 2);
-                out[o + 2] = clamp255((x * (bh - bo) + y * (bv - bo) + 4 * bo + 2) >> 2);
-                out[o + 3] = 255;
+                let texel = (x * 4 + y) as usize;
+                out[texel] = u32::from_le_bytes([
+                    clamp255((rx + y * drv) >> 2),
+                    clamp255((gx + y * dgv) >> 2),
+                    clamp255((bx_c + y * dbv) >> 2),
+                    255,
+                ]);
             }
         }
         return;
     }
 
-    let mut base = [[0i32; 3]; 2];
-    for c in 0..3 {
-        if individual {
-            base[0][c] = expand4((b[c] >> 4) as i32);
-            base[1][c] = expand4((b[c] & 15) as i32);
-        } else {
-            base[0][c] = expand5((b[c] >> 3) as i32);
-            base[1][c] = expand5(((b[c] >> 3) as i32) + K_DELTA[(b[c] & 7) as usize]);
-        }
+    let base0: [i32; 3];
+    let base1: [i32; 3];
+    if individual {
+        base0 = [
+            expand4((b[0] >> 4) as i32),
+            expand4((b[1] >> 4) as i32),
+            expand4((b[2] >> 4) as i32),
+        ];
+        base1 = [
+            expand4((b[0] & 15) as i32),
+            expand4((b[1] & 15) as i32),
+            expand4((b[2] & 15) as i32),
+        ];
+    } else {
+        base0 = [
+            expand5((b[0] >> 3) as i32),
+            expand5((b[1] >> 3) as i32),
+            expand5((b[2] >> 3) as i32),
+        ];
+        base1 = [
+            expand5(((b[0] >> 3) as i32) + K_DELTA[(b[0] & 7) as usize]),
+            expand5(((b[1] >> 3) as i32) + K_DELTA[(b[1] & 7) as usize]),
+            expand5(((b[2] >> 3) as i32) + K_DELTA[(b[2] & 7) as usize]),
+        ];
     }
-    let tables = [(b[3] >> 5) as usize, ((b[3] >> 2) & 7) as usize];
+    let mut mods0 = ETC1_MODIFIERS[(b[3] >> 5) as usize];
+    let mut mods1 = ETC1_MODIFIERS[((b[3] >> 2) & 7) as usize];
+    if !opaque {
+        mods0[0] = 0;
+        mods1[0] = 0;
+    }
+    let mut pal0 = crate::simd_kernels::pack_etc_palette4(base0, mods0);
+    let mut pal1 = crate::simd_kernels::pack_etc_palette4(base1, mods1);
+    if !opaque {
+        pal0[2] = 0;
+        pal1[2] = 0;
+    }
     let flipped = (b[3] & 1) != 0;
-    for x in 0..4 {
-        for y in 0..4 {
-            let texel = x * 4 + y;
-            let idx = index_of(texel);
-            let o = texel * 4;
-            if !opaque && idx == 2 {
-                out[o] = 0; out[o + 1] = 0; out[o + 2] = 0; out[o + 3] = 0;
-                continue;
+    if flipped {
+        // y in 0..2 -> sub 0, y in 2..4 -> sub 1 (texel = x * 4 + y)
+        for x in 0..4usize {
+            let base_t = x * 4;
+            for y in 0..2usize {
+                let t = base_t + y;
+                let idx = ((((msb >> t) & 1) << 1) | ((lsb >> t) & 1)) as usize;
+                out[t] = pal0[idx];
             }
-            let sub = if flipped { if y >= 2 { 1 } else { 0 } } else { if x >= 2 { 1 } else { 0 } };
-            let modifier = if !opaque && idx == 0 { 0 } else { ETC1_MODIFIERS[tables[sub]][idx] };
-            out[o] = clamp255(base[sub][0] + modifier);
-            out[o + 1] = clamp255(base[sub][1] + modifier);
-            out[o + 2] = clamp255(base[sub][2] + modifier);
-            out[o + 3] = 255;
+            for y in 2..4usize {
+                let t = base_t + y;
+                let idx = ((((msb >> t) & 1) << 1) | ((lsb >> t) & 1)) as usize;
+                out[t] = pal1[idx];
+            }
+        }
+    } else {
+        // x in 0..2 -> texels 0..8 use pal0; x in 2..4 -> texels 8..16 use pal1
+        for t in 0..8usize {
+            let idx = ((((msb >> t) & 1) << 1) | ((lsb >> t) & 1)) as usize;
+            out[t] = pal0[idx];
+        }
+        for t in 8..16usize {
+            let idx = ((((msb >> t) & 1) << 1) | ((lsb >> t) & 1)) as usize;
+            out[t] = pal1[idx];
         }
     }
 }
 
 #[inline]
-fn eac_index(b: &[u8], texel: usize) -> usize {
-    let mut bits = 0u64;
-    for i in 2..8 {
-        bits = (bits << 8) | (b[i] as u64);
-    }
-    ((bits >> (45 - texel * 3)) & 7) as usize
+fn eac_bits48(b: &[u8]) -> u64 {
+    u64::from_be_bytes([0, 0, b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[inline]
-fn eac_modifier(b: &[u8], texel: usize) -> i32 {
-    EAC_MODIFIERS[(b[1] & 15) as usize][eac_index(b, texel)]
-}
-
-fn decode_r11(b: &[u8], texel: usize, is_signed: bool) -> u16 {
-    let multiplier = (b[1] >> 4) as i32;
-    let modifier = eac_modifier(b, texel);
-    let scaled = if multiplier != 0 { modifier * multiplier * 8 } else { modifier };
+fn decode_r11_with_bits(
+    base_byte: u8,
+    multiplier: i32,
+    mod_table: &[i32; 8],
+    bits48: u64,
+    texel: usize,
+    is_signed: bool,
+) -> u16 {
+    let idx = ((bits48 >> (45 - texel * 3)) & 7) as usize;
+    let modifier = mod_table[idx];
+    let scaled = if multiplier != 0 {
+        modifier * multiplier * 8
+    } else {
+        modifier
+    };
     if !is_signed {
-        let value = ((b[0] as i32) * 8 + 4 + scaled).clamp(0, 2047);
+        let value = ((base_byte as i32) * 8 + 4 + scaled).clamp(0, 2047);
         ((value << 5) | (value >> 6)) as u16
     } else {
-        let base = std::cmp::max(-127, (b[0] as i8) as i32);
+        let base = std::cmp::max(-127, (base_byte as i8) as i32);
         let value = (base * 8 + scaled).clamp(-1023, 1023);
         let magnitude = value.abs();
         let expanded = (magnitude << 5) | (magnitude >> 5);
@@ -212,7 +268,7 @@ fn decode_r11(b: &[u8], texel: usize, is_signed: bool) -> u16 {
     }
 }
 
-fn etc_block_bytes(format: MocktailRustEtcFormat) -> usize {
+pub(crate) fn etc_block_bytes(format: MocktailRustEtcFormat) -> usize {
     match format {
         MocktailRustEtcFormat::Etc2Rgba8
         | MocktailRustEtcFormat::EacRg11
@@ -221,15 +277,14 @@ fn etc_block_bytes(format: MocktailRustEtcFormat) -> usize {
     }
 }
 
-fn etc_decoded_texel_bytes(format: MocktailRustEtcFormat) -> usize {
+pub(crate) fn etc_decoded_texel_bytes(format: MocktailRustEtcFormat) -> usize {
     match format {
         MocktailRustEtcFormat::EacR11 | MocktailRustEtcFormat::EacR11Signed => 2,
         _ => 4,
     }
 }
 
-#[no_mangle]
-pub extern "C" fn mocktail_rust_decode_etc_image_block_rows(
+pub(crate) fn decode_etc_image_block_rows_internal(
     format: MocktailRustEtcFormat,
     source: *const u8,
     source_bytes: usize,
@@ -269,49 +324,143 @@ pub extern "C" fn mocktail_rust_decode_etc_image_block_rows(
 
     let src_slice = unsafe { slice::from_raw_parts(source, source_bytes) };
     let dst_slice = unsafe { slice::from_raw_parts_mut(destination, destination_bytes) };
+    let width_us = width as usize;
+    let height_us = height as usize;
+    let blocks_wide_us = blocks_wide as usize;
+    let row_stride_bytes = width_us * texel_bytes;
 
-    let mut rgba = [0u8; 64];
+    let mut rgba = [0u32; 16];
 
     for by in first_block_row..end_block_row {
-        for bx in 0..blocks_wide as u32 {
-            let block_offset = ((by as usize) * (blocks_wide as usize) + (bx as usize)) * block_bytes;
+        let base_y = (by as usize) * 4;
+        let full_y = base_y + 4 <= height_us;
+        for bx in 0..blocks_wide_us {
+            let block_offset = ((by as usize) * blocks_wide_us + bx) * block_bytes;
             let block = &src_slice[block_offset..block_offset + block_bytes];
+            let base_x = bx * 4;
+            let interior = full_y && base_x + 4 <= width_us;
 
             match format {
-                MocktailRustEtcFormat::Etc2Rgb8 => decode_rgb_block(block, false, &mut rgba),
-                MocktailRustEtcFormat::Etc2Rgb8A1 => decode_rgb_block(block, true, &mut rgba),
-                MocktailRustEtcFormat::Etc2Rgba8 => decode_rgb_block(&block[8..16], false, &mut rgba),
-                _ => {}
-            }
-
-            for y in 0..4u32 {
-                let py = (by as u64) * 4 + (y as u64);
-                if py >= (height as u64) {
-                    continue;
-                }
-                for x in 0..4u32 {
-                    let px = (bx as u64) * 4 + (x as u64);
-                    if px >= (width as u64) {
-                        continue;
-                    }
-                    let texel = (x * 4 + y) as usize;
-                    let out_offset = ((py as usize) * (width as usize) + (px as usize)) * texel_bytes;
-                    match format {
-                        MocktailRustEtcFormat::Etc2Rgb8 | MocktailRustEtcFormat::Etc2Rgb8A1 | MocktailRustEtcFormat::Etc2Rgba8 => {
-                            dst_slice[out_offset..out_offset + 4].copy_from_slice(&rgba[texel * 4..texel * 4 + 4]);
-                            if format == MocktailRustEtcFormat::Etc2Rgba8 {
-                                let alpha = (block[0] as i32) + eac_modifier(block, texel) * ((block[1] >> 4) as i32);
-                                dst_slice[out_offset + 3] = clamp255(alpha);
+                MocktailRustEtcFormat::Etc2Rgb8 | MocktailRustEtcFormat::Etc2Rgb8A1 => {
+                    decode_rgb_block_u32(
+                        block,
+                        format == MocktailRustEtcFormat::Etc2Rgb8A1,
+                        &mut rgba,
+                    );
+                    if interior {
+                        for y in 0..4usize {
+                            let row_off = (base_y + y) * row_stride_bytes + base_x * 4;
+                            let row_px = [rgba[y], rgba[4 + y], rgba[8 + y], rgba[12 + y]];
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    row_px.as_ptr().cast::<u8>(),
+                                    dst_slice.as_mut_ptr().add(row_off),
+                                    16,
+                                );
                             }
                         }
-                        MocktailRustEtcFormat::EacR11 | MocktailRustEtcFormat::EacR11Signed
-                        | MocktailRustEtcFormat::EacRg11 | MocktailRustEtcFormat::EacRg11Signed => {
-                            let is_signed = format == MocktailRustEtcFormat::EacR11Signed || format == MocktailRustEtcFormat::EacRg11Signed;
-                            let channels = texel_bytes / 2;
-                            for channel in 0..channels {
-                                let val = decode_r11(&block[channel * 8..(channel + 1) * 8], texel, is_signed);
-                                dst_slice[out_offset + channel * 2] = val as u8;
-                                dst_slice[out_offset + channel * 2 + 1] = (val >> 8) as u8;
+                    } else {
+                        for y in 0..4usize {
+                            let py = base_y + y;
+                            if py >= height_us {
+                                break;
+                            }
+                            for x in 0..4usize {
+                                let px = base_x + x;
+                                if px >= width_us {
+                                    break;
+                                }
+                                let out_off = py * row_stride_bytes + px * 4;
+                                dst_slice[out_off..out_off + 4]
+                                    .copy_from_slice(&rgba[x * 4 + y].to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                MocktailRustEtcFormat::Etc2Rgba8 => {
+                    decode_rgb_block_u32(&block[8..16], false, &mut rgba);
+                    let alpha_bits = eac_bits48(block);
+                    let alpha_lut = crate::simd_kernels::pack_eac_alpha_lut8(
+                        block[0] as i32,
+                        (block[1] >> 4) as i32,
+                        &EAC_MODIFIERS[(block[1] & 15) as usize],
+                    );
+                    for t in 0..16usize {
+                        let a = alpha_lut[((alpha_bits >> (45 - t * 3)) & 7) as usize] as u32;
+                        rgba[t] = (rgba[t] & 0x00FF_FFFF) | (a << 24);
+                    }
+                    if interior {
+                        for y in 0..4usize {
+                            let row_off = (base_y + y) * row_stride_bytes + base_x * 4;
+                            let row_px = [rgba[y], rgba[4 + y], rgba[8 + y], rgba[12 + y]];
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    row_px.as_ptr().cast::<u8>(),
+                                    dst_slice.as_mut_ptr().add(row_off),
+                                    16,
+                                );
+                            }
+                        }
+                    } else {
+                        for y in 0..4usize {
+                            let py = base_y + y;
+                            if py >= height_us {
+                                break;
+                            }
+                            for x in 0..4usize {
+                                let px = base_x + x;
+                                if px >= width_us {
+                                    break;
+                                }
+                                let out_off = py * row_stride_bytes + px * 4;
+                                dst_slice[out_off..out_off + 4]
+                                    .copy_from_slice(&rgba[x * 4 + y].to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                MocktailRustEtcFormat::EacR11
+                | MocktailRustEtcFormat::EacR11Signed
+                | MocktailRustEtcFormat::EacRg11
+                | MocktailRustEtcFormat::EacRg11Signed => {
+                    let is_signed = format == MocktailRustEtcFormat::EacR11Signed
+                        || format == MocktailRustEtcFormat::EacRg11Signed;
+                    let channels = texel_bytes / 2;
+                    let bits0 = eac_bits48(&block[0..8]);
+                    let mult0 = (block[1] >> 4) as i32;
+                    let tbl0 = &EAC_MODIFIERS[(block[1] & 15) as usize];
+                    let (bits1, mult1, tbl1) = if channels == 2 {
+                        (
+                            eac_bits48(&block[8..16]),
+                            (block[9] >> 4) as i32,
+                            &EAC_MODIFIERS[(block[9] & 15) as usize],
+                        )
+                    } else {
+                        (0, 0, tbl0)
+                    };
+                    for y in 0..4usize {
+                        let py = base_y + y;
+                        if py >= height_us {
+                            break;
+                        }
+                        for x in 0..4usize {
+                            let px = base_x + x;
+                            if px >= width_us {
+                                break;
+                            }
+                            let texel = x * 4 + y;
+                            let out_off = py * row_stride_bytes + px * texel_bytes;
+                            let v0 = decode_r11_with_bits(
+                                block[0], mult0, tbl0, bits0, texel, is_signed,
+                            );
+                            dst_slice[out_off] = v0 as u8;
+                            dst_slice[out_off + 1] = (v0 >> 8) as u8;
+                            if channels == 2 {
+                                let v1 = decode_r11_with_bits(
+                                    block[8], mult1, tbl1, bits1, texel, is_signed,
+                                );
+                                dst_slice[out_off + 2] = v1 as u8;
+                                dst_slice[out_off + 3] = (v1 >> 8) as u8;
                             }
                         }
                     }
@@ -320,6 +469,31 @@ pub extern "C" fn mocktail_rust_decode_etc_image_block_rows(
         }
     }
     1
+}
+
+#[no_mangle]
+pub extern "C" fn mocktail_rust_decode_etc_image_block_rows(
+    format: MocktailRustEtcFormat,
+    source: *const u8,
+    source_bytes: usize,
+    width: u32,
+    height: u32,
+    first_block_row: u32,
+    block_row_count: u32,
+    destination: *mut u8,
+    destination_bytes: usize,
+) -> c_int {
+    decode_etc_image_block_rows_internal(
+        format,
+        source,
+        source_bytes,
+        width,
+        height,
+        first_block_row,
+        block_row_count,
+        destination,
+        destination_bytes,
+    )
 }
 
 
@@ -2518,10 +2692,7 @@ pub extern "C" fn mocktail_rust_audio_apply_gain_f32(
         gain
     };
     let slice = unsafe { std::slice::from_raw_parts_mut(samples, count) };
-    for sample in slice.iter_mut() {
-        let val = *sample * safe_gain;
-        *sample = val.clamp(-1.0, 1.0);
-    }
+    crate::simd_kernels::audio_apply_gain_f32(slice, safe_gain);
 }
 
 #[no_mangle]
@@ -2535,10 +2706,6 @@ pub extern "C" fn mocktail_rust_audio_convert_f32_to_i16(
     }
     let in_slice = unsafe { std::slice::from_raw_parts(src, count) };
     let out_slice = unsafe { std::slice::from_raw_parts_mut(dst, count) };
-    for (s_in, s_out) in in_slice.iter().zip(out_slice.iter_mut()) {
-        let clamped = s_in.clamp(-1.0, 1.0);
-        let scaled = (clamped * 32767.0).round();
-        *s_out = scaled as i16;
-    }
+    crate::simd_kernels::audio_convert_f32_to_i16(in_slice, out_slice);
 }
 

@@ -53,20 +53,64 @@ void mocktail_android_log_set_observer(MocktailAndroidLogObserver observer) {
 }
 
 int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
+  const char* safe_tag = tag ? tag : "?";
+  const MocktailAndroidLogObserver observer =
+      g_log_observer.load(std::memory_order_acquire);
+
   va_list args;
   va_start(args, fmt);
-  va_list observer_args;
-  va_copy(observer_args, args);
-  char message[4096] = {};
-  if (fmt != nullptr) {
-    (void)vsnprintf(message, sizeof(message), fmt, observer_args);
+
+  // Fast single-format path: avoid zeroing 4 KiB, avoid formatting twice, and
+  // issue a single fwrite(stderr) instead of three separate locked fprintf calls.
+  char line[4096];
+  const int prefix_len =
+      std::snprintf(line, sizeof(line), "[%s/%s] ", PriorityChar(prio),
+                    safe_tag);
+  if (prefix_len > 0 && static_cast<size_t>(prefix_len) + 2 < sizeof(line)) {
+    int body_len = 0;
+    if (fmt != nullptr) {
+      va_list copy;
+      va_copy(copy, args);
+      body_len = std::vsnprintf(
+          line + prefix_len, sizeof(line) - static_cast<size_t>(prefix_len) - 1,
+          fmt, copy);
+      va_end(copy);
+    }
+    const size_t avail_body =
+        sizeof(line) - static_cast<size_t>(prefix_len) - 2;
+    if (body_len >= 0 && static_cast<size_t>(body_len) <= avail_body) {
+      const size_t msg_end =
+          static_cast<size_t>(prefix_len) + static_cast<size_t>(body_len);
+      line[msg_end] = '\n';
+      (void)std::fwrite(line, 1, msg_end + 1, stderr);
+      if (observer != nullptr) {
+        line[msg_end] = '\0';
+        observer(prio, tag, line + prefix_len);
+      }
+      va_end(args);
+      return body_len;
+    }
   }
-  va_end(observer_args);
-  fprintf(stderr, "[%s/%s] ", PriorityChar(prio), tag ? tag : "?");
-  int ret = fmt != nullptr ? vfprintf(stderr, fmt, args) : 0;
-  fprintf(stderr, "\n");
+
+  // Overflow fallback for >4 KiB messages: preserve full output on stderr.
+  char truncated[4096];
+  if (observer != nullptr) {
+    va_list copy;
+    va_copy(copy, args);
+    if (fmt != nullptr) {
+      (void)std::vsnprintf(truncated, sizeof(truncated), fmt, copy);
+    } else {
+      truncated[0] = '\0';
+    }
+    va_end(copy);
+  }
+  std::fprintf(stderr, "[%s/%s] ", PriorityChar(prio), safe_tag);
+  const int ret = fmt != nullptr ? std::vfprintf(stderr, fmt, args) : 0;
+  std::fputc('\n', stderr);
   va_end(args);
-  NotifyObserver(prio, tag, message);
+  if (observer != nullptr) {
+    observer(prio, tag, truncated);
+  }
   return ret;
 }
 

@@ -6,6 +6,8 @@ pub mod android_looper;
 pub use android_looper::*;
 pub mod apk_signature_rs;
 pub use apk_signature_rs::*;
+pub mod asset_cache;
+pub use asset_cache::*;
 pub mod audio_runtime;
 pub use audio_runtime::*;
 pub mod browser_tracker_service;
@@ -14,6 +16,9 @@ pub mod candidate_approval;
 pub use candidate_approval::*;
 pub mod cpu_runtime;
 pub use cpu_runtime::*;
+pub mod etc2_pool;
+pub use etc2_pool::*;
+pub mod simd_kernels;
 #[cfg(any(test, feature = "updater"))]
 pub(crate) mod capstone_ffi;
 pub mod deriver_json;

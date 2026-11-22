@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -525,12 +526,24 @@ struct VulkanEtc2Emulation::State {
   const std::uint32_t upscale =
       SmallTextureUpscale(std::getenv("MOCKTAIL_SMALL_TEXTURE_UPSCALE"));
 
-  std::mutex staging_pool_mutex;
-  std::vector<Staging> staging_pool;
-  VkDeviceSize staging_pool_bytes = 0;
+  static constexpr std::size_t kStagingBucketCount = 12;
   static constexpr std::size_t kMaxPooledStagingEntries = 32;
   static constexpr VkDeviceSize kMaxPooledStagingBytes =
       16ULL * 1024ULL * 1024ULL;
+
+  std::mutex staging_pool_mutex;
+  std::array<std::vector<Staging>, kStagingBucketCount> staging_buckets;
+  std::size_t staging_pool_count = 0;
+  VkDeviceSize staging_pool_bytes = 0;
+
+  void CollectAllPooledLocked(std::vector<Staging>* out) {
+    for (auto& bucket : staging_buckets) {
+      out->insert(out->end(), bucket.begin(), bucket.end());
+      bucket.clear();
+    }
+    staging_pool_count = 0;
+    staging_pool_bytes = 0;
+  }
 
   bool AcquireStaging(const HostDevice& dev, VkDeviceSize size,
                       Staging* staging, std::uint8_t** mapped) {
@@ -540,31 +553,47 @@ struct VulkanEtc2Emulation::State {
     {
       std::lock_guard<std::mutex> lock(staging_pool_mutex);
       if (g_staging_trim_requested.exchange(false, std::memory_order_acq_rel)) {
-        trim_doomed.swap(staging_pool);
-        staging_pool_bytes = 0;
-      } else if (!staging_pool.empty() && size > 0) {
+        CollectAllPooledLocked(&trim_doomed);
+      } else if (staging_pool_count > 0 && size > 0) {
         const VkDeviceSize max_acceptable =
             std::max<VkDeviceSize>(size * 2U, 256U * 1024U);
-        std::size_t best_index = staging_pool.size();
-        for (std::size_t i = 0; i < staging_pool.size(); ++i) {
-          const Staging& cand = staging_pool[i];
-          if (cand.device != dev.device || cand.mapped == nullptr ||
-              cand.size < size || cand.size > max_acceptable) {
+        const std::size_t start_bucket = std::min<std::size_t>(
+            mocktail_rust_vulkan_etc2_staging_bucket(size),
+            kStagingBucketCount - 1);
+        const std::size_t end_bucket =
+            std::min<std::size_t>(start_bucket + 2, kStagingBucketCount);
+        for (std::size_t b = start_bucket; b < end_bucket && !hit; ++b) {
+          auto& bucket = staging_buckets[b];
+          if (bucket.empty()) {
             continue;
           }
-          if (best_index == staging_pool.size() ||
-              (cand.host_cached && !staging_pool[best_index].host_cached) ||
-              cand.size < staging_pool[best_index].size) {
-            best_index = i;
+          // Host-cached buffers are placed at the back of each bucket for O(1) pop.
+          std::size_t best_index = bucket.size();
+          for (std::size_t i = bucket.size(); i-- > 0;) {
+            const Staging& cand = bucket[i];
+            if (cand.device != dev.device || cand.mapped == nullptr ||
+                cand.size < size || cand.size > max_acceptable) {
+              continue;
+            }
+            if (cand.host_cached && cand.size <= size + (size >> 2)) {
+              best_index = i;
+              break;
+            }
+            if (best_index == bucket.size() ||
+                (cand.host_cached && !bucket[best_index].host_cached) ||
+                cand.size < bucket[best_index].size) {
+              best_index = i;
+            }
           }
-        }
-        if (best_index < staging_pool.size()) {
-          *staging = staging_pool[best_index];
-          *mapped = staging->mapped;
-          staging_pool_bytes -= staging->size;
-          staging_pool[best_index] = staging_pool.back();
-          staging_pool.pop_back();
-          hit = true;
+          if (best_index < bucket.size()) {
+            *staging = bucket[best_index];
+            *mapped = staging->mapped;
+            staging_pool_bytes -= staging->size;
+            --staging_pool_count;
+            bucket[best_index] = bucket.back();
+            bucket.pop_back();
+            hit = true;
+          }
         }
       }
     }
@@ -586,19 +615,25 @@ struct VulkanEtc2Emulation::State {
     {
       std::lock_guard<std::mutex> lock(staging_pool_mutex);
       if (trim) {
-        to_destroy.insert(to_destroy.end(), staging_pool.begin(),
-                          staging_pool.end());
-        staging_pool.clear();
-        staging_pool_bytes = 0;
+        CollectAllPooledLocked(&to_destroy);
         to_destroy.insert(to_destroy.end(), items.begin(), items.end());
       } else {
         for (const Staging& staging : items) {
           if (staging.mapped != nullptr && staging.size > 0 &&
               staging.size <= kMaxPooledStagingBytes / 2U &&
-              staging_pool.size() < kMaxPooledStagingEntries &&
+              staging_pool_count < kMaxPooledStagingEntries &&
               staging_pool_bytes + staging.size <= kMaxPooledStagingBytes) {
+            const std::size_t b = std::min<std::size_t>(
+                mocktail_rust_vulkan_etc2_staging_bucket(staging.size),
+                kStagingBucketCount - 1);
+            auto& bucket = staging_buckets[b];
+            if (staging.host_cached || bucket.empty()) {
+              bucket.push_back(staging);
+            } else {
+              bucket.insert(bucket.begin(), staging);
+            }
             staging_pool_bytes += staging.size;
-            staging_pool.push_back(staging);
+            ++staging_pool_count;
           } else {
             to_destroy.push_back(staging);
           }
@@ -616,13 +651,16 @@ struct VulkanEtc2Emulation::State {
     std::vector<Staging> doomed;
     {
       std::lock_guard<std::mutex> lock(staging_pool_mutex);
-      for (auto it = staging_pool.begin(); it != staging_pool.end();) {
-        if (it->device == dev.device) {
-          staging_pool_bytes -= it->size;
-          doomed.push_back(*it);
-          it = staging_pool.erase(it);
-        } else {
-          ++it;
+      for (auto& bucket : staging_buckets) {
+        for (auto it = bucket.begin(); it != bucket.end();) {
+          if (it->device == dev.device) {
+            staging_pool_bytes -= it->size;
+            --staging_pool_count;
+            doomed.push_back(*it);
+            it = bucket.erase(it);
+          } else {
+            ++it;
+          }
         }
       }
     }

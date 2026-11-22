@@ -518,6 +518,22 @@ int mocktail_rust_decode_etc_image_block_rows(
     uint8_t* destination,
     size_t destination_bytes);
 
+typedef struct MocktailRustEtcDecodeJob {
+    MocktailRustEtcFormat format;
+    const uint8_t* source;
+    size_t source_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint8_t* destination;
+    size_t destination_bytes;
+    bool ok;
+} MocktailRustEtcDecodeJob;
+
+void mocktail_rust_decode_etc_jobs(
+    MocktailRustEtcDecodeJob* jobs,
+    size_t count,
+    uint32_t worker_count);
+
 // ============================================================================
 // 27. ZIP Archive Manager
 // ============================================================================
@@ -4895,6 +4911,16 @@ void mocktail_rust_memory_note_engine_low_memory_invoked(void);
 void mocktail_rust_memory_notify_background(bool is_background);
 
 void mocktail_rust_memory_dump_stats(void);
+
+int32_t mocktail_rust_asset_cache_resolve(
+    const char* root,
+    const char* filename,
+    char* out_buf,
+    size_t out_cap);
+
+void mocktail_rust_asset_cache_trim(int32_t android_trim_level);
+
+size_t mocktail_rust_vulkan_etc2_staging_bucket(uint64_t size);
 
 struct MocktailRustALooper;
 typedef int (*MocktailRustALooperCallbackFn)(int fd, int events, void* data);

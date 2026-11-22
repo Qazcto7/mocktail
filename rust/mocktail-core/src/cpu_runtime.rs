@@ -828,9 +828,14 @@ const UAPI_FUTEX_CLOCK_REALTIME: c_int = 256;
 const UAPI_FUTEX_BITSET_MATCH_ANY: u32 = 0xffff_ffff;
 
 #[inline]
-fn adaptive_mutex_spin_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| host_topology().allowed_logical.len() > 4)
+fn adaptive_mutex_spin_iters() -> u32 {
+    static ITERS: OnceLock<u32> = OnceLock::new();
+    *ITERS.get_or_init(|| match host_topology().allowed_logical.len() {
+        0..=4 => 0,
+        5..=8 => 16,
+        9..=16 => 32,
+        _ => 48,
+    })
 }
 
 #[inline]
@@ -899,8 +904,9 @@ fn normal_mutex_lock(mutex: *mut c_void, shared: u16) -> c_int {
     if normal_mutex_trylock(state, shared) == 0 {
         return 0;
     }
-    if adaptive_mutex_spin_enabled() {
-        for _ in 0..32 {
+    let spin_iters = adaptive_mutex_spin_iters();
+    if spin_iters > 0 {
+        for _ in 0..spin_iters {
             if (state.load(Ordering::Relaxed) & BIONIC_MUTEX_STATE_MASK) == BIONIC_MUTEX_UNLOCKED
                 && normal_mutex_trylock(state, shared) == 0
             {
@@ -971,8 +977,9 @@ fn owned_mutex_lock(mutex: *mut c_void, mut old_state: u16) -> c_int {
         }
     }
 
-    if adaptive_mutex_spin_enabled() {
-        for _ in 0..32 {
+    let spin_iters = adaptive_mutex_spin_iters();
+    if spin_iters > 0 {
+        for _ in 0..spin_iters {
             if state.load(Ordering::Relaxed) == unlocked
                 && state
                     .compare_exchange(
@@ -1370,6 +1377,18 @@ pub extern "C" fn mocktail_bionic_pthread_rwlock_rdlock(
     if try_rdlock(state) == 0 {
         return 0;
     }
+    let spin_iters = adaptive_mutex_spin_iters();
+    if spin_iters > 0 {
+        for _ in 0..spin_iters {
+            if !rwlock_owned_by_writer(state.load(Ordering::Relaxed)) {
+                let rc = try_rdlock(state);
+                if rc == 0 || rc == libc::EAGAIN {
+                    return rc;
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
     loop {
         let rc = try_rdlock(state);
         if rc == 0 || rc == libc::EAGAIN {
@@ -1407,6 +1426,18 @@ pub extern "C" fn mocktail_bionic_pthread_rwlock_wrlock(
     }
     if try_wrlock(state, writer_tid) == 0 {
         return 0;
+    }
+    let spin_iters = adaptive_mutex_spin_iters();
+    if spin_iters > 0 {
+        for _ in 0..spin_iters {
+            let s = state.load(Ordering::Relaxed);
+            if !rwlock_owned_by_writer(s) && !rwlock_owned_by_readers(s) {
+                if try_wrlock(state, writer_tid) == 0 {
+                    return 0;
+                }
+            }
+            std::hint::spin_loop();
+        }
     }
     loop {
         if try_wrlock(state, writer_tid) == 0 {

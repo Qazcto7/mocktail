@@ -101,57 +101,10 @@ std::string_view StripAssetUriPrefix(std::string_view path) {
   return path;
 }
 
-bool HasUnsafePathSegment(std::string_view path) {
-  if (path.empty() || path[0] == '/') {
-    return true;
-  }
-  return path == "." || path == ".." ||
-         path.find("/../") != std::string_view::npos || path.find("../") == 0 ||
-         (path.size() >= 3 && path.rfind("/..") == path.size() - 3) ||
-         path.find("//") != std::string_view::npos;
-}
-
-std::string_view StripAndroidAssetPrefix(std::string_view path) {
-  static constexpr const char* kPrefixes[] = {
-      "assets/",
-      "content/",
-  };
-  for (const char* prefix : kPrefixes) {
-    const size_t prefix_len = std::strlen(prefix);
-    if (path.size() >= prefix_len && path.substr(0, prefix_len) == prefix) {
-      return path.substr(prefix_len);
-    }
-  }
-  return path;
-}
-
-bool FileExists(const std::string& path) {
-  struct stat st;
-  return !path.empty() && ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
-struct AssetLookupCache {
-  std::mutex mutex;
-  std::unordered_map<std::string, std::string> resolved_paths;
-};
-
-AssetLookupCache g_asset_lookup_cache;
-constexpr std::size_t kMaxCachedAssetPaths = 1024 * 5;
 std::once_flag g_register_asset_trim_once;
 
 extern "C" void mocktail_android_trim_asset_cache(int32_t android_trim_level) {
-  std::scoped_lock lock(g_asset_lookup_cache.mutex);
-  if (android_trim_level >= 15) {
-    g_asset_lookup_cache.resolved_paths.clear();
-  } else if (android_trim_level >= 10 &&
-             g_asset_lookup_cache.resolved_paths.size() > 256) {
-    const std::size_t target_keep =
-        g_asset_lookup_cache.resolved_paths.size() / 2;
-    while (g_asset_lookup_cache.resolved_paths.size() > target_keep) {
-      g_asset_lookup_cache.resolved_paths.erase(
-          g_asset_lookup_cache.resolved_paths.begin());
-    }
-  }
+  mocktail_rust_asset_cache_trim(android_trim_level);
 }
 
 void RegisterAssetCacheTrimCallback() {
@@ -165,66 +118,19 @@ void RegisterAssetCacheTrimCallback() {
   });
 }
 
-std::string AssetCacheKey(const std::string& root,
-                          const std::string& requested) {
-  std::string key;
-  key.reserve(root.size() + 1 + requested.size());
-  key.append(root);
-  key.push_back('\0');
-  key.append(requested);
-  return key;
-}
-
 std::string ResolveAssetPath(const char* filename) {
   RegisterAssetCacheTrimCallback();
   if (filename == nullptr) {
     return {};
   }
-  const std::string_view requested_view = StripAssetUriPrefix(filename);
-  if (HasUnsafePathSegment(requested_view)) {
-    return {};
-  }
-
-  const std::string requested(requested_view);
   const char* root_env = GetEnvNonEmpty("MOCKTAIL_ASSET_ROOT");
-  const std::string root = root_env != nullptr ? root_env : "rbx_bin/assets";
-  const std::string cache_key = AssetCacheKey(root, requested);
-
-  {
-    std::scoped_lock lock(g_asset_lookup_cache.mutex);
-    auto it = g_asset_lookup_cache.resolved_paths.find(cache_key);
-    if (it != g_asset_lookup_cache.resolved_paths.end()) {
-      if (FileExists(it->second)) {
-        return it->second;
-      }
-      g_asset_lookup_cache.resolved_paths.erase(it);
-    }
+  const char* root = root_env != nullptr ? root_env : "rbx_bin/assets";
+  char resolved[4096];
+  const int32_t len = mocktail_rust_asset_cache_resolve(
+      root, filename, resolved, sizeof(resolved));
+  if (len > 0) {
+    return std::string(resolved, static_cast<std::size_t>(len));
   }
-
-  const std::string stripped(StripAndroidAssetPrefix(requested_view));
-
-  const std::vector<std::string> candidates = {
-      root + "/" + requested,
-      root + "/" + stripped,
-      root + "/ExtraContent/" + requested,
-      root + "/ExtraContent/" + stripped,
-  };
-  for (const std::string& candidate : candidates) {
-    if (FileExists(candidate)) {
-      std::scoped_lock lock(g_asset_lookup_cache.mutex);
-      if (g_asset_lookup_cache.resolved_paths.size() >=
-              kMaxCachedAssetPaths &&
-          g_asset_lookup_cache.resolved_paths.find(cache_key) ==
-              g_asset_lookup_cache.resolved_paths.end()) {
-        g_asset_lookup_cache.resolved_paths.erase(
-            g_asset_lookup_cache.resolved_paths.begin());
-      }
-      g_asset_lookup_cache.resolved_paths.insert_or_assign(cache_key,
-                                                           candidate);
-      return candidate;
-    }
-  }
-
   return {};
 }
 

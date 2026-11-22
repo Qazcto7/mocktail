@@ -1803,22 +1803,7 @@ pub unsafe extern "C" fn mocktail_rust_audio_calc_pcm_s16le_peak(
         return 0;
     }
     let slice = std::slice::from_raw_parts(data, size_bytes);
-    let mut peak = 0i32;
-    let mut i = 0;
-    while i + 1 < size_bytes {
-        let b0 = slice[i] as i32;
-        let b1 = slice[i + 1] as i32;
-        let mut word = b0 | (b1 << 8);
-        if word >= 32768 {
-            word -= 65536;
-        }
-        let abs_val = word.abs();
-        if abs_val > peak {
-            peak = abs_val;
-        }
-        i += 2;
-    }
-    peak
+    crate::simd_kernels::audio_calc_pcm_s16le_peak(slice)
 }
 
 #[no_mangle]

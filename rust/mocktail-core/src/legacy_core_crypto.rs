@@ -556,6 +556,30 @@ pub extern "C" fn mocktail_rust_percent_decode(
 // 5. System Memory & Process Memory Monitoring (/proc/self/status)
 // ============================================================================
 
+fn parse_status_memory_str(text: &str) -> Option<(u64, u64)> {
+    let mut rss: Option<u64> = None;
+    let mut swap: Option<u64> = None;
+    for line in text.lines() {
+        let (target, rest) = if let Some(rest) = line.strip_prefix("VmRSS:") {
+            (&mut rss, rest)
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            (&mut swap, rest)
+        } else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        if let (Some(num), Some("kB"), None) = (tokens.next(), tokens.next(), tokens.next()) {
+            if let Ok(kib) = num.parse::<u64>() {
+                *target = kib.checked_mul(1024);
+            }
+        }
+        if rss.is_some() && swap.is_some() {
+            break;
+        }
+    }
+    Some((rss?, swap.unwrap_or(0)))
+}
+
 /// Parses VmRSS and VmSwap in kibibytes from a /proc/self/status buffer.
 #[no_mangle]
 pub extern "C" fn mocktail_rust_parse_status_memory(
@@ -571,27 +595,9 @@ pub extern "C" fn mocktail_rust_parse_status_memory(
         Ok(t) => t,
         Err(_) => return 0,
     };
-
-    let parse_field = |field: &str| -> Option<u64> {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix(field) {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() == 2 && parts[1] == "kB" {
-                    if let Ok(kib) = parts[0].parse::<u64>() {
-                        return kib.checked_mul(1024);
-                    }
-                }
-            }
-        }
-        None
+    let Some((rss, swap)) = parse_status_memory_str(text) else {
+        return 0;
     };
-
-    let rss = match parse_field("VmRSS:") {
-        Some(r) => r,
-        None => return 0,
-    };
-    let swap = parse_field("VmSwap:").unwrap_or(0);
-
     unsafe {
         *out_rss = rss;
         *out_swap = swap;
@@ -599,26 +605,69 @@ pub extern "C" fn mocktail_rust_parse_status_memory(
     1
 }
 
-/// Reads /proc/self/status directly and parses RSS and Swap memory safely.
+/// Reads /proc/self/status directly into a stack buffer (zero heap allocations)
+/// and parses RSS and Swap memory safely.
 #[no_mangle]
 pub extern "C" fn mocktail_rust_read_self_memory(out_rss: *mut u64, out_swap: *mut u64) -> c_int {
     if out_rss.is_null() || out_swap.is_null() {
         return 0;
     }
-    let file = match File::open("/proc/self/status") {
-        Ok(f) => f,
-        Err(_) => return 0,
-    };
-    let mut reader = BufReader::new(file);
-    let mut content = String::with_capacity(4096);
-    if reader.read_to_string(&mut content).is_err() {
-        return 0;
+    #[cfg(target_os = "linux")]
+    {
+        let fd = unsafe {
+            libc::open(
+                b"/proc/self/status\0".as_ptr().cast(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf.as_mut_ptr().add(total).cast(),
+                    buf.len() - total,
+                )
+            };
+            if n > 0 {
+                total += n as usize;
+            } else if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        unsafe { libc::close(fd) };
+        let Ok(text) = std::str::from_utf8(&buf[..total]) else {
+            return 0;
+        };
+        let Some((rss, swap)) = parse_status_memory_str(text) else {
+            return 0;
+        };
+        unsafe {
+            *out_rss = rss;
+            *out_swap = swap;
+        }
+        1
     }
-    let c_content = match CString::new(content) {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
-    mocktail_rust_parse_status_memory(c_content.as_ptr(), out_rss, out_swap)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(content) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        let Some((rss, swap)) = parse_status_memory_str(&content) else {
+            return 0;
+        };
+        unsafe {
+            *out_rss = rss;
+            *out_swap = swap;
+        }
+        1
+    }
 }
 
 // ============================================================================

@@ -2,7 +2,6 @@
 //! internal cache evictor, and safe engine low-memory signal coordinator.
 
 use std::ffi::c_int;
-use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -275,8 +274,34 @@ pub fn parse_meminfo(content: &str) -> Option<HostMemInfo> {
 fn read_host_meminfo() -> Option<HostMemInfo> {
     #[cfg(target_os = "linux")]
     {
-        let content = fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo(&content)
+        // Zero-allocation stack-buffered read: MemTotal/MemFree/MemAvailable/Buffers/Cached/Swap
+        // all appear within the first ~1 KiB of /proc/meminfo.
+        let fd = unsafe {
+            libc::open(
+                b"/proc/meminfo\0".as_ptr().cast(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let mut buf = [0u8; 2048];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = unsafe {
+                libc::read(fd, buf.as_mut_ptr().add(total).cast(), buf.len() - total)
+            };
+            if n > 0 {
+                total += n as usize;
+            } else if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        unsafe { libc::close(fd) };
+        let content = std::str::from_utf8(&buf[..total]).ok()?;
+        parse_meminfo(content)
     }
     #[cfg(not(target_os = "linux"))]
     {

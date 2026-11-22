@@ -16,10 +16,14 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <sys/syscall.h>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
+#if defined(__linux__) && defined(SYS_membarrier)
+#include <linux/membarrier.h>
+#endif
 
 namespace libc_shim {
 
@@ -57,30 +61,102 @@ struct PathMappingSnapshot {
 
 struct alignas(64) ReaderShard {
   std::atomic<std::uint64_t> active{0};
+  std::atomic<bool> claimed{false};
 };
 
-constexpr std::size_t kReaderShardCount = 64;
-std::array<ReaderShard, kReaderShardCount> g_reader_shards{};
-std::atomic<std::uint32_t> g_next_reader_shard{0};
+// Dedicated per-thread slots let readers use zero-LOCK / zero-MFENCE asymmetric
+// RCU barriers via Linux SYS_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED).
+// Any overflow beyond 256 simultaneous threads (or kernels without membarrier)
+// transparently falls back to shared atomic seq_cst shards.
+constexpr std::size_t kDedicatedSlotCount = 256;
+constexpr std::size_t kFallbackShardCount = 64;
+std::array<ReaderShard, kDedicatedSlotCount> g_dedicated_slots{};
+std::array<ReaderShard, kFallbackShardCount> g_fallback_shards{};
+std::atomic<std::uint32_t> g_next_fallback_shard{0};
 std::atomic<PathMappingSnapshot*> g_path_snapshot{nullptr};
 
-std::uint32_t CurrentReaderShardIndex() noexcept {
-  static thread_local const std::uint32_t shard_index =
-      g_next_reader_shard.fetch_add(1, std::memory_order_relaxed) &
-      static_cast<std::uint32_t>(kReaderShardCount - 1U);
-  return shard_index;
+bool MembarrierExpeditedAvailable() noexcept {
+#if defined(__linux__) && defined(SYS_membarrier) && \
+    defined(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) && \
+    defined(MEMBARRIER_CMD_PRIVATE_EXPEDITED)
+  static const bool available = []() noexcept {
+    return ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                     0, 0) == 0;
+  }();
+  return available;
+#else
+  return false;
+#endif
+}
+
+void IssueAsymmetricBarrier() noexcept {
+#if defined(__linux__) && defined(SYS_membarrier) && \
+    defined(MEMBARRIER_CMD_PRIVATE_EXPEDITED)
+  if (MembarrierExpeditedAvailable()) {
+    (void)::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+  }
+#endif
+}
+
+struct ThreadReaderSlot {
+  ReaderShard* shard = nullptr;
+  bool dedicated = false;
+  std::uint64_t depth = 0;
+
+  ThreadReaderSlot() noexcept {
+    if (MembarrierExpeditedAvailable()) {
+      for (ReaderShard& candidate : g_dedicated_slots) {
+        bool expected = false;
+        if (candidate.claimed.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          shard = &candidate;
+          dedicated = true;
+          return;
+        }
+      }
+    }
+    const std::uint32_t idx =
+        g_next_fallback_shard.fetch_add(1, std::memory_order_relaxed) &
+        static_cast<std::uint32_t>(kFallbackShardCount - 1U);
+    shard = &g_fallback_shards[idx];
+  }
+
+  ~ThreadReaderSlot() {
+    if (dedicated && shard != nullptr) {
+      shard->active.store(0, std::memory_order_release);
+      shard->claimed.store(false, std::memory_order_release);
+    }
+  }
+};
+
+ThreadReaderSlot& CurrentReaderSlot() noexcept {
+  static thread_local ThreadReaderSlot slot;
+  return slot;
 }
 
 class SnapshotReadGuard {
  public:
-  SnapshotReadGuard() noexcept
-      : shard_(&g_reader_shards[CurrentReaderShardIndex()]) {
-    shard_->active.fetch_add(1, std::memory_order_seq_cst);
-    snapshot_ = g_path_snapshot.load(std::memory_order_seq_cst);
+  SnapshotReadGuard() noexcept : slot_(&CurrentReaderSlot()) {
+    if (slot_->dedicated) {
+      const std::uint64_t next = ++slot_->depth;
+      slot_->shard->active.store(next, std::memory_order_relaxed);
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      snapshot_ = g_path_snapshot.load(std::memory_order_acquire);
+    } else {
+      slot_->shard->active.fetch_add(1, std::memory_order_seq_cst);
+      snapshot_ = g_path_snapshot.load(std::memory_order_seq_cst);
+    }
   }
 
   ~SnapshotReadGuard() {
-    shard_->active.fetch_sub(1, std::memory_order_release);
+    if (slot_->dedicated) {
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      const std::uint64_t prev = --slot_->depth;
+      slot_->shard->active.store(prev, std::memory_order_release);
+    } else {
+      slot_->shard->active.fetch_sub(1, std::memory_order_release);
+    }
   }
 
   SnapshotReadGuard(const SnapshotReadGuard&) = delete;
@@ -89,7 +165,7 @@ class SnapshotReadGuard {
   const PathMappingSnapshot* get() const noexcept { return snapshot_; }
 
  private:
-  ReaderShard* shard_;
+  ThreadReaderSlot* slot_;
   const PathMappingSnapshot* snapshot_;
 };
 
@@ -260,19 +336,31 @@ std::unique_ptr<PathMappingSnapshot> BuildSnapshotLocked() {
   return snapshot;
 }
 
+void DrainReaderShard(ReaderShard& shard) noexcept {
+  int spins = 0;
+  while (shard.active.load(std::memory_order_acquire) != 0) {
+    if (++spins >= 64) {
+      std::this_thread::yield();
+      spins = 0;
+    }
+  }
+}
+
 void PublishSnapshotLocked() {
   std::unique_ptr<PathMappingSnapshot> next = BuildSnapshotLocked();
   PathMappingSnapshot* old =
       g_path_snapshot.exchange(next.release(), std::memory_order_seq_cst);
   if (old != nullptr) {
-    for (ReaderShard& shard : g_reader_shards) {
-      int spins = 0;
-      while (shard.active.load(std::memory_order_seq_cst) != 0) {
-        if (++spins >= 64) {
-          std::this_thread::yield();
-          spins = 0;
-        }
+    // Synchronize asymmetric membarrier readers before polling active counts.
+    IssueAsymmetricBarrier();
+    for (ReaderShard& shard : g_dedicated_slots) {
+      if (shard.claimed.load(std::memory_order_acquire) ||
+          shard.active.load(std::memory_order_acquire) != 0) {
+        DrainReaderShard(shard);
       }
+    }
+    for (ReaderShard& shard : g_fallback_shards) {
+      DrainReaderShard(shard);
     }
     delete old;
   }

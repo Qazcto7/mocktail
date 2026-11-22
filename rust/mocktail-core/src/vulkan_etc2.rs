@@ -209,6 +209,19 @@ unsafe fn copy_from_mapped_scalar(dst: *mut u8, src: *const u8, size: usize) {
     std::ptr::copy_nonoverlapping(src, dst, size);
 }
 
+pub const VULKAN_ETC2_STAGING_BUCKET_COUNT: usize = 12;
+
+/// Maps a Vulkan staging allocation size to an O(1) power-of-two size-class bucket:
+/// bucket 0: <= 4 KiB, bucket 1: <= 8 KiB, ..., bucket 11: <= 8 MiB (or larger).
+#[no_mangle]
+pub extern "C" fn mocktail_rust_vulkan_etc2_staging_bucket(size: u64) -> usize {
+    if size <= 4096 {
+        return 0;
+    }
+    let ceil_log2 = 64 - (size - 1).leading_zeros() as usize;
+    ceil_log2.saturating_sub(12).min(VULKAN_ETC2_STAGING_BUCKET_COUNT - 1)
+}
+
 #[no_mangle]
 pub extern "C" fn mocktail_rust_vulkan_etc2_copy_from_mapped(
     destination: *mut u8,
@@ -298,5 +311,13 @@ mod tests {
         let mut dst = vec![0u8; 137];
         mocktail_rust_vulkan_etc2_copy_from_mapped(dst.as_mut_ptr(), src.as_ptr(), src.len());
         assert_eq!(dst, src);
+
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(0), 0);
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(4096), 0);
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(4097), 1);
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(8192), 1);
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(65536), 4);
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(8 * 1024 * 1024), 11);
+        assert_eq!(mocktail_rust_vulkan_etc2_staging_bucket(64 * 1024 * 1024), 11);
     }
 }

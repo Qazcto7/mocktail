@@ -131,8 +131,33 @@ fn test_stubs_enabled() -> bool {
 }
 
 fn trace_enabled() -> bool {
-    env_flag_enabled("MOCKTAIL_EGL_TRACE")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("MOCKTAIL_EGL_TRACE"))
 }
+
+#[inline]
+fn cached_default_sym(slot: &AtomicUsize, sym: &[u8]) -> *mut c_void {
+    let cached = slot.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached as *mut c_void;
+    }
+    let found = unsafe { dlsym_default(sym) };
+    if !found.is_null() {
+        slot.store(found as usize, Ordering::Relaxed);
+    }
+    found
+}
+
+static SYM_EGL_DISPLAY: AtomicUsize = AtomicUsize::new(0);
+static SYM_EGL_SURFACE: AtomicUsize = AtomicUsize::new(0);
+static SYM_EGL_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static SYM_EGL_CONFIG: AtomicUsize = AtomicUsize::new(0);
+static SYM_WINDOW_SWAP: AtomicUsize = AtomicUsize::new(0);
+static SYM_WINDOW_SWAP_INTERVAL: AtomicUsize = AtomicUsize::new(0);
+static SYM_WINDOW_MAKE_CURRENT: AtomicUsize = AtomicUsize::new(0);
+static SYM_WINDOW_RELEASE_CURRENT: AtomicUsize = AtomicUsize::new(0);
+static SYM_WINDOW_WIDTH: AtomicUsize = AtomicUsize::new(0);
+static SYM_WINDOW_HEIGHT: AtomicUsize = AtomicUsize::new(0);
 
 type FnPtrGetter = unsafe extern "C" fn() -> *mut c_void;
 type FnWindowSwap = unsafe extern "C" fn() -> bool;
@@ -162,8 +187,8 @@ type HostEglQueryString = unsafe extern "C" fn(EGLDisplay, EGLint) -> *const c_c
 type HostEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type HostEglGetError = unsafe extern "C" fn() -> EGLint;
 
-unsafe fn query_host_handle(sym: &[u8]) -> *mut c_void {
-    let fptr = unsafe { dlsym_default(sym) };
+unsafe fn query_host_handle(slot: &AtomicUsize, sym: &[u8]) -> *mut c_void {
+    let fptr = cached_default_sym(slot, sym);
     if fptr.is_null() {
         return std::ptr::null_mut();
     }
@@ -172,19 +197,19 @@ unsafe fn query_host_handle(sym: &[u8]) -> *mut c_void {
 }
 
 fn real_display() -> EGLDisplay {
-    unsafe { query_host_handle(b"mocktail_egl_display\0") }
+    unsafe { query_host_handle(&SYM_EGL_DISPLAY, b"mocktail_egl_display\0") }
 }
 
 fn real_surface() -> EGLSurface {
-    unsafe { query_host_handle(b"mocktail_egl_surface\0") }
+    unsafe { query_host_handle(&SYM_EGL_SURFACE, b"mocktail_egl_surface\0") }
 }
 
 fn real_context() -> EGLContext {
-    unsafe { query_host_handle(b"mocktail_egl_context\0") }
+    unsafe { query_host_handle(&SYM_EGL_CONTEXT, b"mocktail_egl_context\0") }
 }
 
 fn real_config() -> EGLConfig {
-    unsafe { query_host_handle(b"mocktail_egl_config\0") }
+    unsafe { query_host_handle(&SYM_EGL_CONFIG, b"mocktail_egl_config\0") }
 }
 
 fn host_egl_sym<T: Copy>(name: &[u8]) -> Option<T> {
@@ -878,7 +903,7 @@ pub extern "C" fn mocktail_rust_egl_destroy_context(
 fn make_current_release(expected: EGLDisplay, prev_ctx: usize, primary_ctx: EGLContext) -> EGLBoolean {
     let mut ok = true;
     if prev_ctx == primary_ctx as usize && !primary_ctx.is_null() {
-        let sym = unsafe { dlsym_default(b"mocktail_window_release_current\0") };
+        let sym = cached_default_sym(&SYM_WINDOW_RELEASE_CURRENT, b"mocktail_window_release_current\0");
         if !sym.is_null() {
             let release: FnWindowReleaseCurrent = unsafe { std::mem::transmute(sym) };
             ok = unsafe { release() };
@@ -929,7 +954,7 @@ pub extern "C" fn mocktail_rust_egl_make_current(
 
     if !primary_ctx.is_null() {
         if context == primary_ctx && (draw == primary_surf || read == primary_surf) {
-            let sym = unsafe { dlsym_default(b"mocktail_window_make_current\0") };
+            let sym = cached_default_sym(&SYM_WINDOW_MAKE_CURRENT, b"mocktail_window_make_current\0");
             let ok = if sym.is_null() {
                 false
             } else {
@@ -1074,7 +1099,7 @@ pub extern "C" fn mocktail_rust_egl_query_surface(
     match attribute {
         EGL_WIDTH => {
             let mut w = 1280;
-            let sym = unsafe { dlsym_default(b"mocktail_window_width\0") };
+            let sym = cached_default_sym(&SYM_WINDOW_WIDTH, b"mocktail_window_width\0");
             if !sym.is_null() {
                 let func: FnWindowDim = unsafe { std::mem::transmute(sym) };
                 w = unsafe { func() }.max(1);
@@ -1085,7 +1110,7 @@ pub extern "C" fn mocktail_rust_egl_query_surface(
         }
         EGL_HEIGHT => {
             let mut h = 720;
-            let sym = unsafe { dlsym_default(b"mocktail_window_height\0") };
+            let sym = cached_default_sym(&SYM_WINDOW_HEIGHT, b"mocktail_window_height\0");
             if !sym.is_null() {
                 let func: FnWindowDim = unsafe { std::mem::transmute(sym) };
                 h = unsafe { func() }.max(1);
@@ -1139,7 +1164,7 @@ pub extern "C" fn mocktail_rust_egl_swap_buffers(
         return EGL_FALSE;
     }
     if !real_display().is_null() {
-        let sym = unsafe { dlsym_default(b"mocktail_window_swap_buffers\0") };
+        let sym = cached_default_sym(&SYM_WINDOW_SWAP, b"mocktail_window_swap_buffers\0");
         if sym.is_null() {
             set_error(EGL_BAD_ACCESS);
             return EGL_FALSE;
@@ -1171,7 +1196,7 @@ pub extern "C" fn mocktail_rust_egl_swap_interval(
         return EGL_FALSE;
     }
     if !real_display().is_null() {
-        let sym = unsafe { dlsym_default(b"mocktail_window_set_swap_interval\0") };
+        let sym = cached_default_sym(&SYM_WINDOW_SWAP_INTERVAL, b"mocktail_window_set_swap_interval\0");
         if !sym.is_null() {
             let set_iv: FnWindowSwapInterval = unsafe { std::mem::transmute(sym) };
             let ok = unsafe { set_iv(interval) };

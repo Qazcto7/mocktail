@@ -343,14 +343,20 @@ struct ThreadDeviceDispatchCache {
 static thread_local ThreadDeviceDispatchCache t_device_cache;
 
 struct ThreadCommandBufferDispatchCache {
-  static constexpr std::size_t kSlots = 8;
+  static constexpr std::size_t kSets = 8;
+  static constexpr std::size_t kSlots = kSets * 2;  // 16-slot 2-way O(1) cache
   struct Entry {
     uint64_t generation = 0;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     AdapterState::DeviceDispatch dispatch{};
   };
   Entry entries[kSlots]{};
-  std::size_t next_slot = 0;
+  uint8_t victim_bits = 0;
+
+  static inline std::size_t SetBase(VkCommandBuffer cb) noexcept {
+    const std::uintptr_t h = reinterpret_cast<std::uintptr_t>(cb);
+    return (((h >> 6) ^ (h >> 13)) & (kSets - 1)) * 2;
+  }
 };
 static thread_local ThreadCommandBufferDispatchCache t_command_buffer_cache;
 
@@ -419,11 +425,16 @@ const AdapterState::DeviceDispatch& HostDispatchForDevice(VkDevice device) {
 const AdapterState::DeviceDispatch& HostDispatchForCommandBuffer(
     VkCommandBuffer command_buffer) {
   const uint64_t gen = g_dispatch_generation.load(std::memory_order_acquire);
+  const std::size_t base =
+      ThreadCommandBufferDispatchCache::SetBase(command_buffer);
   if (__builtin_expect(command_buffer != VK_NULL_HANDLE, 1)) {
-    for (auto& entry : t_command_buffer_cache.entries) {
-      if (entry.command_buffer == command_buffer && entry.generation == gen) {
-        return entry.dispatch;
-      }
+    auto& e0 = t_command_buffer_cache.entries[base];
+    if (e0.command_buffer == command_buffer && e0.generation == gen) {
+      return e0.dispatch;
+    }
+    auto& e1 = t_command_buffer_cache.entries[base + 1];
+    if (e1.command_buffer == command_buffer && e1.generation == gen) {
+      return e1.dispatch;
     }
   }
   AdapterState& state = State();
@@ -439,10 +450,20 @@ const AdapterState::DeviceDispatch& HostDispatchForCommandBuffer(
         return candidate.device == device;
       });
   if (dispatch != state.device_dispatches.end()) {
-    auto& slot = t_command_buffer_cache.entries[t_command_buffer_cache.next_slot];
-    t_command_buffer_cache.next_slot =
-        (t_command_buffer_cache.next_slot + 1) %
-        ThreadCommandBufferDispatchCache::kSlots;
+    auto& e0 = t_command_buffer_cache.entries[base];
+    auto& e1 = t_command_buffer_cache.entries[base + 1];
+    std::size_t target = base;
+    if (e0.generation != gen) {
+      target = base;
+    } else if (e1.generation != gen) {
+      target = base + 1;
+    } else {
+      const uint8_t bit = static_cast<uint8_t>(1U << (base >> 1));
+      const std::size_t way = (t_command_buffer_cache.victim_bits & bit) ? 1 : 0;
+      t_command_buffer_cache.victim_bits ^= bit;
+      target = base + way;
+    }
+    auto& slot = t_command_buffer_cache.entries[target];
     slot.generation = gen;
     slot.command_buffer = command_buffer;
     slot.dispatch = *dispatch;

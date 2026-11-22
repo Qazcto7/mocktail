@@ -377,5 +377,23 @@ mod tests {
         // Writing count=2 at loc 5 invalidates loc 6 too so it cannot remain stale.
         assert!(cache.should_set_uniform_matrix4fv(5, 2, 0, mat_pair.as_ptr()));
         assert!(cache.should_set_uniform_matrix4fv(6, 1, 0, mat_b.as_ptr()));
+
+        // Phase 6: BlendEquation, BlendColor, DepthRangef, LineWidth, PixelStorei unpack params.
+        assert!(cache.should_set_blend_equation(0x8006));
+        assert!(!cache.should_set_blend_equation(0x8006));
+        assert!(!cache.should_set_blend_equation_separate(0x8006, 0x8006));
+        assert!(cache.should_set_blend_equation_separate(0x8006, 0x800A));
+        assert!(cache.should_set_blend_color(0.0, 0.5, 1.0, 1.0));
+        assert!(!cache.should_set_blend_color(0.0, 0.5, 1.0, 1.0));
+        assert!(cache.should_set_depth_rangef(0.0, 1.0));
+        assert!(!cache.should_set_depth_rangef(0.0, 1.0));
+        assert!(cache.should_set_line_width(1.0));
+        assert!(!cache.should_set_line_width(1.0));
+        assert!(cache.should_set_pixel_storei(0x0CF2, 256));
+        assert!(!cache.should_set_pixel_storei(0x0CF2, 256));
+        assert!(cache.should_set_pixel_storei(0x0CF3, 4));
+        assert!(!cache.should_set_pixel_storei(0x0CF3, 4));
+        assert!(cache.should_set_pixel_storei(0x0CF4, 8));
+        assert!(!cache.should_set_pixel_storei(0x0CF4, 8));
     }
 }
