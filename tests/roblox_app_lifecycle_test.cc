@@ -3,8 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -218,6 +220,64 @@ TEST_F(RobloxAppLifecycleTest, ShutdownPumpsMainThreadMessagesWhenAvailable) {
   EXPECT_GT(probe_.pump_count, 0);
   EXPECT_EQ(probe_.calls.front(), "pause");
   EXPECT_EQ(probe_.calls.back(), "pump");
+}
+
+TEST_F(RobloxAppLifecycleTest,
+       ShutdownPumpsMainThreadAndHostWhileWorkerBlocksOnPause) {
+  static std::atomic<bool> main_thread_pumped{false};
+  static std::atomic<int> host_pump_calls{0};
+  static std::thread::id main_tid;
+  static std::thread::id pause_tid;
+  static std::thread::id background_tid;
+  static std::thread::id destroy_tid;
+  main_thread_pumped.store(false);
+  host_pump_calls.store(0);
+  main_tid = std::this_thread::get_id();
+  pause_tid = {};
+  background_tid = {};
+  destroy_tid = {};
+
+  RobloxAppLifecycleSymbols symbols = CompleteSymbols();
+  symbols.app_bridge_v2_pause_app = [](JNIEnv *, jclass) {
+    pause_tid = std::this_thread::get_id();
+    while (!main_thread_pumped.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  };
+  symbols.set_task_scheduler_background_mode = [](JNIEnv *, jclass, jboolean,
+                                                  jstring) {
+    background_tid = std::this_thread::get_id();
+  };
+  symbols.app_bridge_v2_destroy_app = [](JNIEnv *, jclass) {
+    destroy_tid = std::this_thread::get_id();
+  };
+  symbols.call_messages_from_main_thread = [](JNIEnv *, jclass) {
+    if (std::this_thread::get_id() == main_tid) {
+      main_thread_pumped.store(true, std::memory_order_release);
+    }
+  };
+
+  RobloxAppShutdownOptions options;
+  options.acquire_worker_env = [](void *ctx) -> JNIEnv * {
+    return static_cast<JNIEnv *>(ctx);
+  };
+  options.acquire_worker_env_context = &jni_.env;
+  options.host_pump = [](void *) {
+    if (std::this_thread::get_id() == main_tid) {
+      host_pump_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  options.step_timeout_ms = 5000;
+
+  RobloxAppLifecycle lifecycle(symbols);
+  const RobloxAppShutdownResult result =
+      lifecycle.Shutdown(&jni_.env, clazz_, options);
+  EXPECT_TRUE(result.ok());
+  EXPECT_NE(pause_tid, main_tid);
+  EXPECT_EQ(background_tid, main_tid);
+  EXPECT_NE(destroy_tid, main_tid);
+  EXPECT_TRUE(main_thread_pumped.load(std::memory_order_acquire));
+  EXPECT_GT(host_pump_calls.load(std::memory_order_relaxed), 0);
 }
 
 } // namespace

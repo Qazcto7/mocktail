@@ -18,6 +18,20 @@ using SetTaskSchedulerBackgroundModeFn = void (*)(JNIEnv *env, jclass clazz,
                                                   jstring context);
 using NativeAppBridgeV2DestroyAppFn = void (*)(JNIEnv *env, jclass clazz);
 using NativeCallMessagesFromMainThreadFn = void (*)(JNIEnv *env, jclass clazz);
+using AcquireShutdownWorkerJniEnvFn = JNIEnv *(*)(void *context);
+using ShutdownHostPumpFn = void (*)(void *context);
+
+struct RobloxAppShutdownOptions {
+  // Optional: when provided, PauseApp and DestroyApp run on a dedicated worker
+  // thread while the main thread pumps both Roblox main-thread messages and
+  // host window/Wayland events so shutdown cannot deadlock or starve the
+  // compositor.
+  AcquireShutdownWorkerJniEnvFn acquire_worker_env = nullptr;
+  void *acquire_worker_env_context = nullptr;
+  ShutdownHostPumpFn host_pump = nullptr;
+  void *host_pump_context = nullptr;
+  int step_timeout_ms = 15000;
+};
 
 struct RobloxAppLifecycleSymbols {
   NativeAppBridgeV2PauseAppFn app_bridge_v2_pause_app = nullptr;
@@ -95,6 +109,8 @@ public:
   // Runs the supported ASMA shutdown sequence exactly once:
   //   pause app -> scheduler background(true, "ASMA.stop") -> destroy app.
   RobloxAppShutdownResult Shutdown(JNIEnv *env, jclass native_gl_class);
+  RobloxAppShutdownResult Shutdown(JNIEnv *env, jclass native_gl_class,
+                                   const RobloxAppShutdownOptions &options);
 
   bool stopped() const;
 

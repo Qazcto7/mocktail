@@ -5,7 +5,6 @@ use std::os::raw::{c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::slice;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use crate::*;
 
 // ============================================================================
@@ -1002,9 +1001,13 @@ pub(crate) fn sha256_regular_file_strict(
         return Err(format!("cannot open regular file: {}", label));
     }
     use std::os::unix::io::FromRawFd;
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::posix_fadvise(fd.as_raw(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    }
     let mut file = unsafe { File::from_raw_fd(fd.release()) };
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16384];
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
@@ -1012,7 +1015,24 @@ pub(crate) fn sha256_regular_file_strict(
             Err(_) => return Err(format!("cannot read regular file: {}", label)),
         }
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hex::encode(hasher.finish().as_ref()))
+}
+
+fn hash_single_asset_file(
+    full_path: &Path,
+    buf: &mut [u8],
+) -> Result<String, (c_int, String)> {
+    let mut file = File::open(full_path)
+        .map_err(|_| (-6, format!("cannot open file {}", full_path.display())))?;
+    let mut file_hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    loop {
+        match file.read(buf) {
+            Ok(0) => break,
+            Ok(n) => file_hasher.update(&buf[..n]),
+            Err(_) => return Err((-7, format!("cannot read file {}", full_path.display()))),
+        }
+    }
+    Ok(hex::encode(file_hasher.finish().as_ref()))
 }
 
 pub(crate) fn hash_asset_tree_dir(root_path: &Path) -> Result<(String, usize), (c_int, String)> {
@@ -1027,30 +1047,75 @@ pub(crate) fn hash_asset_tree_dir(root_path: &Path) -> Result<(String, usize), (
 
     files.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
 
-    let mut tree_hasher = Sha256::new();
+    let worker_count = if files.len() >= 16 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(1)
+    } else {
+        1
+    };
 
-    for rel_path in &files {
-        let full_path = root_path.join(rel_path);
-        let mut file = File::open(&full_path)
-            .map_err(|_| (-6, format!("cannot open file {}", full_path.display())))?;
-        let mut file_hasher = Sha256::new();
-        let mut buf = [0u8; 16384];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => file_hasher.update(&buf[..n]),
-                Err(_) => return Err((-7, format!("cannot read file {}", full_path.display()))),
-            }
+    let mut tree_hasher = ring::digest::Context::new(&ring::digest::SHA256);
+
+    if worker_count <= 1 {
+        let mut buf = vec![0u8; 128 * 1024];
+        for rel_path in &files {
+            let full_path = root_path.join(rel_path);
+            let file_sha = hash_single_asset_file(&full_path, &mut buf)?;
+            let rel_unix_str = rel_path.to_string_lossy().replace('\\', "/");
+            tree_hasher.update(file_sha.as_bytes());
+            tree_hasher.update(b"  ");
+            tree_hasher.update(rel_unix_str.as_bytes());
+            tree_hasher.update(&[0u8]);
         }
-        let file_sha = hex::encode(file_hasher.finalize());
-        let rel_unix_str = rel_path.to_string_lossy().replace('\\', "/");
-        tree_hasher.update(file_sha.as_bytes());
-        tree_hasher.update(b"  ");
-        tree_hasher.update(rel_unix_str.as_bytes());
-        tree_hasher.update(&[0u8]);
+    } else {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let next_index = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let mut slots: Vec<std::sync::Mutex<Option<Result<String, (c_int, String)>>>> =
+            (0..files.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+        std::thread::scope(|scope| {
+            let files_ref = &files;
+            let slots_ref = &slots;
+            let next_ref = &next_index;
+            let failed_ref = &failed;
+            for _ in 0..worker_count {
+                scope.spawn(move || {
+                    let mut buf = vec![0u8; 128 * 1024];
+                    while !failed_ref.load(Ordering::Relaxed) {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= files_ref.len() {
+                            break;
+                        }
+                        let full_path = root_path.join(&files_ref[idx]);
+                        let res = hash_single_asset_file(&full_path, &mut buf);
+                        if res.is_err() {
+                            failed_ref.store(true, Ordering::Relaxed);
+                        }
+                        if let Ok(mut guard) = slots_ref[idx].lock() {
+                            *guard = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+
+        for (rel_path, slot) in files.iter().zip(slots.drain(..)) {
+            let res = slot
+                .into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Err((-7, "asset hash worker aborted".to_string())))?;
+            let rel_unix_str = rel_path.to_string_lossy().replace('\\', "/");
+            tree_hasher.update(res.as_bytes());
+            tree_hasher.update(b"  ");
+            tree_hasher.update(rel_unix_str.as_bytes());
+            tree_hasher.update(&[0u8]);
+        }
     }
 
-    Ok((hex::encode(tree_hasher.finalize()), files.len()))
+    Ok((hex::encode(tree_hasher.finish().as_ref()), files.len()))
 }
 
 #[no_mangle]

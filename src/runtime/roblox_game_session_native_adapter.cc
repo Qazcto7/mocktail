@@ -606,8 +606,20 @@ Status RobloxGameSessionNativeAdapter::Shutdown() {
   if (!status.ok()) {
     return status;
   }
-  const RobloxAppShutdownResult shutdown =
-      app_lifecycle_.Shutdown(env, binding_.objects.native_gl_class);
+  RobloxAppShutdownOptions shutdown_options;
+  if (environment_.valid()) {
+    shutdown_options.acquire_worker_env = [](void* ctx) -> JNIEnv* {
+      auto* provider = static_cast<const JniEnvironmentProvider*>(ctx);
+      JNIEnv* worker_env = nullptr;
+      return provider != nullptr && provider->Acquire(&worker_env).ok()
+                 ? worker_env
+                 : nullptr;
+    };
+    shutdown_options.acquire_worker_env_context =
+        const_cast<JniEnvironmentProvider*>(&environment_);
+  }
+  const RobloxAppShutdownResult shutdown = app_lifecycle_.Shutdown(
+      env, binding_.objects.native_gl_class, shutdown_options);
   if (!shutdown.ok()) {
     return PlatformError(shutdown.message);
   }

@@ -603,7 +603,7 @@ impl MocktailRustBackgroundPayloadUpdate {
             ];
 
             let mut guard = sync.mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let mut delay = interval.min(Duration::from_millis(5000));
+            let mut delay = interval.min(Duration::from_secs(20));
             loop {
                 let (next_guard, _) = sync
                     .wake
@@ -620,11 +620,23 @@ impl MocktailRustBackgroundPayloadUpdate {
                     continue;
                 };
                 guard.child = Some(pid);
+                let mut stop_deadline: Option<std::time::Instant> = None;
+                let mut sent_sigkill = false;
                 while let Some(child_pid) = guard.child {
                     let exited = unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), libc::WNOHANG) };
                     if exited == child_pid || (exited < 0 && last_errno() == libc::ECHILD) {
                         guard.child = None;
                     } else {
+                        if guard.stopped {
+                            let deadline = *stop_deadline
+                                .get_or_insert_with(|| std::time::Instant::now() + Duration::from_millis(1500));
+                            if !sent_sigkill && std::time::Instant::now() >= deadline {
+                                sent_sigkill = true;
+                                unsafe {
+                                    libc::kill(child_pid, libc::SIGKILL);
+                                }
+                            }
+                        }
                         let (next_guard, _) = sync
                             .wake
                             .wait_timeout(guard, Duration::from_millis(50))

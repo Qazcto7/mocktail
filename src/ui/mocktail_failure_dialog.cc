@@ -302,16 +302,41 @@ gboolean OnProgressPacket(gint descriptor, GIOCondition condition,
 }
 
 int MonitorProgress() {
+  // Defer GTK4/Adwaita/Wayland initialization until an actual progress packet
+  // arrives so fast no-op startup preflights pay zero GUI startup overhead.
+  std::string initial_message;
+  char packet[kMaximumPacketBytes];
+  while (true) {
+    const ssize_t received = recv(STDIN_FILENO, packet, sizeof(packet), 0);
+    if (received < 0 && errno == EINTR) {
+      continue;
+    }
+    if (received <= 0 || packet[0] == kSuccessPacket ||
+        packet[0] == kFailurePacket) {
+      return EXIT_SUCCESS;
+    }
+    if (packet[0] == kProgressPacket) {
+      initial_message = ValidProgressMessage(
+          std::string_view(packet + 1, static_cast<std::size_t>(received - 1)));
+      break;
+    }
+  }
+
   if (!InitializeUi(UiStyle::kProgress)) {
     return EXIT_FAILURE;
   }
   ProgressState state;
   state.loop = g_main_loop_new(nullptr, FALSE);
+  PresentProgressWindow(&state, initial_message);
   state.source_id = g_unix_fd_add(
       STDIN_FILENO,
       static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL),
       OnProgressPacket, &state);
   if (state.source_id == 0) {
+    if (state.window != nullptr) {
+      gtk_window_destroy(state.window);
+      g_object_unref(state.window);
+    }
     g_main_loop_unref(state.loop);
     return EXIT_FAILURE;
   }

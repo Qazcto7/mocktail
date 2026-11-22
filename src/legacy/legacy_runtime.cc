@@ -7128,6 +7128,7 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       }
     }
     std::cout << "  [main] window closed, shutting down\n" << std::flush;
+    mocktail::window::BeginShutdown();
     real_frame_presented = mocktail::window::HasPresentedFrame();
     if (text_input_bridge != nullptr) {
       input_shutdown_completed = text_input_bridge->Shutdown().ok();
@@ -7186,9 +7187,21 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
         JNIEnv* shutdown_env = AttachMainThreadJniEnv();
         mocktail::runtime::RobloxAppLifecycle lifecycle(
             *lifecycle_resolution.symbols());
+        mocktail::runtime::RobloxAppShutdownOptions shutdown_options;
+        shutdown_options.acquire_worker_env = [](void*) -> JNIEnv* {
+          JNIEnv* worker_env = AttachMainThreadJniEnv();
+          if (worker_env == nullptr || !InitializeActiveHostAbiThread()) {
+            return nullptr;
+          }
+          return worker_env;
+        };
+        shutdown_options.host_pump = [](void*) {
+          mocktail::window::PumpHostEventsForShutdown();
+        };
         const mocktail::runtime::RobloxAppShutdownResult shutdown_result =
             lifecycle.Shutdown(shutdown_env,
-                               g_native_gl_class_for_main_thread);
+                               g_native_gl_class_for_main_thread,
+                               shutdown_options);
         lifecycle_shutdown_completed = shutdown_result.ok();
         std::cout << "  [main] Roblox lifecycle shutdown: "
                   << mocktail::runtime::RobloxAppShutdownStatusName(

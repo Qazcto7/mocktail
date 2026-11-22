@@ -164,6 +164,14 @@ bool MakeCurrentOnThread();
 
 bool ReleaseCurrentOnThread();
 
+// Signals the render thread to stop blocking in SwapBuffers while guest
+// lifecycle teardown runs on shutdown.
+void BeginShutdown();
+
+// Dispatches host window/Wayland events on the main thread during shutdown so
+// the compositor stays responsive while Roblox finishes PauseApp/DestroyApp.
+void PumpHostEventsForShutdown();
+
 void Shutdown();
 
 bool IsInitialised();

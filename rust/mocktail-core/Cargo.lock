@@ -381,6 +381,7 @@ dependencies = [
  "hex",
  "httparse",
  "libc",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",

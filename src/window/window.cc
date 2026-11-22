@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -194,8 +195,17 @@ struct WindowState {
 };
 
 static WindowState g_state;
+static std::thread::id g_main_thread_id{};
 static std::atomic<int> g_real_swap_count{0};
+static std::atomic<int> g_visible_present_count{0};
 static std::atomic<bool> g_window_minimized{false};
+static std::atomic<bool> g_is_wayland_video{false};
+static std::atomic<bool> g_window_visible_atomic{false};
+static std::atomic<bool> g_show_window_requested{false};
+static std::atomic<bool> g_raise_window_requested{false};
+static std::atomic<bool> g_window_shutting_down{false};
+static std::atomic<int> g_desired_swap_interval{1};
+static std::atomic<int> g_applied_swap_interval{1};
 static std::atomic<uint64_t> g_first_present_ticks_ns{0};
 static InputPumpPacer g_input_pump_pacer;
 static PresentLifecycleGate g_present_lifecycle;
@@ -856,6 +866,7 @@ void ShowWindowAccordingToStartupMode() {
     SDL_ShowWindow(g_state.sdl_window);
     SDL_RaiseWindow(g_state.sdl_window);
     g_state.visible = true;
+    g_window_visible_atomic.store(true, std::memory_order_release);
   } else {
     fprintf(stderr, "  [window] hidden until first Roblox frame\n");
   }
@@ -1180,6 +1191,15 @@ bool Init(int width, int height, const char* title) {
   g_state.fullscreen_readiness_present_baseline = 0;
   g_fullscreen_request_gate.Reset();
   g_fullscreen_menu_request_gate.Reset();
+  g_main_thread_id = std::this_thread::get_id();
+  g_is_wayland_video.store(false, std::memory_order_release);
+  g_window_visible_atomic.store(false, std::memory_order_release);
+  g_show_window_requested.store(false, std::memory_order_release);
+  g_raise_window_requested.store(false, std::memory_order_release);
+  g_window_shutting_down.store(false, std::memory_order_release);
+  g_visible_present_count.store(0, std::memory_order_release);
+  g_desired_swap_interval.store(1, std::memory_order_release);
+  g_applied_swap_interval.store(1, std::memory_order_release);
   g_real_swap_count.store(0, std::memory_order_relaxed);
 
   if (!ConfigureGraphicsBackendBeforeSDL()) {
@@ -1192,6 +1212,11 @@ bool Init(int width, int height, const char* title) {
       fprintf(stderr, "  [window] SDL_Init failed: %s\n", SDL_GetError());
       return false;
     }
+    const char* vulkan_video_driver = SDL_GetCurrentVideoDriver();
+    g_is_wayland_video.store(
+        vulkan_video_driver != nullptr &&
+            std::strcmp(vulkan_video_driver, "wayland") == 0,
+        std::memory_order_release);
     const WindowStartupPresentationPlan presentation =
         RestoredWindowPresentationPlan();
     SDL_WindowFlags window_flags = ApplyHighPixelDensityWindowFlag(
@@ -1257,6 +1282,7 @@ bool Init(int width, int height, const char* title) {
     int pixel_height = 0;
     SDL_GetWindowSizeInPixels(g_state.sdl_window, &pixel_width, &pixel_height);
     g_state.visible = true;
+    g_window_visible_atomic.store(true, std::memory_order_release);
     fprintf(stderr,
             "  [window] direct Vulkan window mapped for WSI configure "
             "(%dx%d pixels)\n",
@@ -1325,6 +1351,10 @@ bool Init(int width, int height, const char* title) {
     fprintf(stderr, "  [window] SDL_Init failed: %s\n", SDL_GetError());
     return false;
   }
+  const char* gl_video_driver = SDL_GetCurrentVideoDriver();
+  g_is_wayland_video.store(
+      gl_video_driver != nullptr && std::strcmp(gl_video_driver, "wayland") == 0,
+      std::memory_order_release);
   if (WindowTraceEnabled()) {
     fprintf(stderr, "  [window] SDL_Init(SDL_INIT_VIDEO) succeeded (video=%s)\n",
             SDL_GetCurrentVideoDriver());
@@ -1727,18 +1757,36 @@ void* GetGLProcAddress(const char* name) {
 }
 
 void ShowIfHidden() {
-  if (!g_state.initialised || !g_state.sdl_window || g_state.visible ||
+  if (!g_state.initialised || !g_state.sdl_window ||
+      g_window_visible_atomic.load(std::memory_order_acquire) ||
       IsDisabledEnv("MOCKTAIL_SHOW_WINDOW_ON_FIRST_SWAP")) {
+    return;
+  }
+  // SDL3 window creation/mapping APIs (especially on Wayland) must run on the
+  // main thread that owns the SDL event pump. Defer cross-thread requests from
+  // the render thread to PumpEvents() to prevent Wayland configure/swap
+  // deadlocks.
+  if (std::this_thread::get_id() != g_main_thread_id) {
+    g_show_window_requested.store(true, std::memory_order_release);
+    return;
+  }
+  if (g_state.visible) {
+    g_window_visible_atomic.store(true, std::memory_order_release);
     return;
   }
   SDL_ShowWindow(g_state.sdl_window);
   SDL_RaiseWindow(g_state.sdl_window);
   g_state.visible = true;
+  g_window_visible_atomic.store(true, std::memory_order_release);
   fprintf(stderr, "  [window] shown on first Roblox frame\n");
 }
 
 void RaiseAndFocus() {
   if (!g_state.initialised || !g_state.sdl_window) {
+    return;
+  }
+  if (std::this_thread::get_id() != g_main_thread_id) {
+    g_raise_window_requested.store(true, std::memory_order_release);
     return;
   }
   SDL_RaiseWindow(g_state.sdl_window);
@@ -1791,14 +1839,29 @@ bool SetSwapInterval(int interval) {
   }
   int applied = std::clamp(requested, g_state.min_swap_interval,
                             g_state.max_swap_interval);
-  if (!g_state.egl_swap_interval(g_state.egl_display, applied)) {
-    if (applied != 0 || g_state.max_swap_interval < 1 ||
+  g_desired_swap_interval.store(applied, std::memory_order_release);
+  // On Wayland, calling eglSwapBuffers with swap_interval > 0 on a hidden or
+  // minimized surface can block indefinitely waiting for a wl_surface.frame
+  // callback. Keep EGL at interval 0 until the window is visibly presenting.
+  int effective = applied;
+  if (g_is_wayland_video.load(std::memory_order_acquire) &&
+      g_state.min_swap_interval == 0 &&
+      (!g_window_visible_atomic.load(std::memory_order_acquire) ||
+       g_window_minimized.load(std::memory_order_acquire) ||
+       g_visible_present_count.load(std::memory_order_relaxed) < 2)) {
+    effective = 0;
+  }
+  if (!g_state.egl_swap_interval(g_state.egl_display, effective)) {
+    if (effective != 0 || g_state.max_swap_interval < 1 ||
         !g_state.egl_swap_interval(g_state.egl_display, 1)) {
-      std::fprintf(stderr, "  [window] eglSwapInterval(%d) failed\n", applied);
+      std::fprintf(stderr, "  [window] eglSwapInterval(%d) failed\n", effective);
       return false;
     }
     applied = 1;
+    effective = 1;
+    g_desired_swap_interval.store(1, std::memory_order_release);
   }
+  g_applied_swap_interval.store(effective, std::memory_order_release);
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true, std::memory_order_relaxed)) {
     std::fprintf(stderr, "  [window] present_mode=%s swap_interval=%d%s\n",
@@ -1814,6 +1877,9 @@ bool SwapBuffers() {
   auto present_scope = g_present_lifecycle.EnterPresent();
   if (!present_scope) {
     return false;
+  }
+  if (g_window_shutting_down.load(std::memory_order_acquire)) {
+    return true;
   }
   if (!g_state.initialised || !g_state.sdl_window) {
     if (WindowTraceEnabled()) {
@@ -1831,6 +1897,27 @@ bool SwapBuffers() {
               "display/surface/context is unavailable\n");
     }
     return false;
+  }
+
+  const bool window_visible =
+      g_window_visible_atomic.load(std::memory_order_acquire);
+  const bool window_minimized =
+      g_window_minimized.load(std::memory_order_acquire);
+  if (g_is_wayland_video.load(std::memory_order_acquire) &&
+      g_state.egl_swap_interval != nullptr && g_state.min_swap_interval == 0) {
+    const int visible_frames =
+        g_visible_present_count.load(std::memory_order_relaxed);
+    const int target_interval =
+        (!window_visible || window_minimized || visible_frames < 2)
+            ? 0
+            : g_desired_swap_interval.load(std::memory_order_acquire);
+    if (target_interval !=
+        g_applied_swap_interval.load(std::memory_order_relaxed)) {
+      if (g_state.egl_swap_interval(g_state.egl_display, target_interval)) {
+        g_applied_swap_interval.store(target_interval,
+                                      std::memory_order_release);
+      }
+    }
   }
 
   graphics::GlesTextOverlayCompositor* text_overlay = nullptr;
@@ -1863,6 +1950,16 @@ bool SwapBuffers() {
     fprintf(stderr, "  [window] SDL_GL_SwapWindow failed: %s\n",
             SDL_GetError());
     return false;
+  }
+
+  if (window_visible && !window_minimized) {
+    const int cur = g_visible_present_count.load(std::memory_order_relaxed);
+    if (cur < 4) {
+      g_visible_present_count.store(cur + 1, std::memory_order_release);
+    }
+  } else if (window_minimized &&
+             !g_window_shutting_down.load(std::memory_order_acquire)) {
+    SDL_Delay(16);
   }
 
   const int swap_count =
@@ -2351,7 +2448,14 @@ void MaybeReportVulkanPresentStall() {
 bool PumpEvents() {
   if (g_termination_signal != 0) {
     g_state.quit_requested = true;
+    g_window_shutting_down.store(true, std::memory_order_release);
     return false;
+  }
+  if (g_show_window_requested.exchange(false, std::memory_order_acq_rel)) {
+    ShowIfHidden();
+  }
+  if (g_raise_window_requested.exchange(false, std::memory_order_acq_rel)) {
+    RaiseAndFocus();
   }
   MaybeSynchronizeRestoredFullscreenState();
   MaybeApplyRobloxFullscreenMenuRequest();
@@ -2415,11 +2519,13 @@ bool PumpEvents() {
     if (event.type == SDL_EVENT_QUIT) {
       if (!ShouldIgnoreCloseRequest()) {
         g_state.quit_requested = true;
+        g_window_shutting_down.store(true, std::memory_order_release);
       }
     }
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
       if (!ShouldIgnoreCloseRequest()) {
         g_state.quit_requested = true;
+        g_window_shutting_down.store(true, std::memory_order_release);
       }
     }
     if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST &&
@@ -2635,6 +2741,7 @@ bool PumpEvents() {
                 "present\n",
                 delay_ms);
         g_state.quit_requested = true;
+        g_window_shutting_down.store(true, std::memory_order_release);
       }
     }
   }
@@ -2679,8 +2786,29 @@ uint64_t PaceInputPump() {
   return delay_ns;
 }
 
+void BeginShutdown() {
+  g_window_shutting_down.store(true, std::memory_order_release);
+  if (g_state.initialised && std::this_thread::get_id() == g_main_thread_id) {
+    SDL_PumpEvents();
+  }
+}
+
+void PumpHostEventsForShutdown() {
+  if (g_state.initialised && std::this_thread::get_id() == g_main_thread_id) {
+    SDL_PumpEvents();
+  }
+}
+
 void Shutdown() {
+  g_window_shutting_down.store(true, std::memory_order_release);
   g_window_minimized.store(false, std::memory_order_release);
+  g_window_visible_atomic.store(false, std::memory_order_release);
+  g_show_window_requested.store(false, std::memory_order_release);
+  g_raise_window_requested.store(false, std::memory_order_release);
+  g_is_wayland_video.store(false, std::memory_order_release);
+  g_visible_present_count.store(0, std::memory_order_release);
+  g_desired_swap_interval.store(1, std::memory_order_release);
+  g_applied_swap_interval.store(1, std::memory_order_release);
   g_input_pump_pacer.Reset();
   g_pre_text_input_pump_gate.Deactivate();
   g_platform_event_observer.Deactivate();

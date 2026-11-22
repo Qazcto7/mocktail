@@ -848,7 +848,7 @@ fn create_workspace(parent: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn find_staged_candidate(
+fn find_staged_candidate_metadata(
     paths: &UpdatePathsData,
     identity: &ExpectedIdentityData,
     exact_supported: bool,
@@ -900,21 +900,36 @@ fn find_staged_candidate(
             });
         }
     }
-    let Some(candidate) = matched else {
+    matched.unwrap_or_default()
+}
+
+fn find_staged_candidate(
+    paths: &UpdatePathsData,
+    identity: &ExpectedIdentityData,
+    exact_supported: bool,
+) -> CandidateData {
+    let candidate = find_staged_candidate_metadata(paths, identity, exact_supported);
+    if !candidate.is_valid() {
         return CandidateData::default();
-    };
+    }
     if verify_payload_internal(&candidate.staged.payload_directory).is_err() {
         return CandidateData::default();
     }
     candidate
 }
 
-fn rejection_marker_path(
-    paths: &UpdatePathsData,
-    candidate: &CandidateData,
-    graphics_backend: i32,
-) -> Option<PathBuf> {
-    if !candidate.staged.is_valid() || paths.runtime_binary.as_os_str().is_empty() {
+fn candidate_matches_identity(candidate: &CandidateData, identity: &ExpectedIdentityData) -> bool {
+    candidate.is_valid()
+        && candidate.staged.version_name == identity.version_name
+        && candidate.staged.version_code == identity.version_code
+        && identity
+            .exact_build_id
+            .as_ref()
+            .is_none_or(|bid| &candidate.staged.build_id == bid)
+}
+
+fn rejection_fingerprint(paths: &UpdatePathsData) -> Option<(String, String)> {
+    if paths.runtime_binary.as_os_str().is_empty() {
         return None;
     }
     let runtime_build_id = read_elf_build_id_file(&paths.runtime_binary)?;
@@ -945,7 +960,19 @@ fn rejection_marker_path(
         }
     }
     let digest = sha256_bytes_hex(fingerprint.as_bytes());
-    let digest16 = &digest[..digest.len().min(16)];
+    let digest16 = digest[..digest.len().min(16)].to_string();
+    Some((runtime_build_id, digest16))
+}
+
+fn rejection_marker_path(
+    paths: &UpdatePathsData,
+    candidate: &CandidateData,
+    graphics_backend: i32,
+) -> Option<PathBuf> {
+    if !candidate.staged.is_valid() {
+        return None;
+    }
+    let (runtime_build_id, digest16) = rejection_fingerprint(paths)?;
     let backend_name = canary_backend_name_str(graphics_backend);
     Some(paths.data_root.join("rejections").join(format!(
         "{}-{}-{}-{}.txt",
@@ -953,15 +980,37 @@ fn rejection_marker_path(
     )))
 }
 
-fn record_rejection(
+fn derivation_rejection_marker_path(
     paths: &UpdatePathsData,
-    candidate: &CandidateData,
-    graphics_backend: i32,
-    reason: &str,
-) {
-    let Some(marker) = rejection_marker_path(paths, candidate, graphics_backend) else {
-        return;
-    };
+    payload_id: &str,
+) -> Option<PathBuf> {
+    if payload_id.is_empty() {
+        return None;
+    }
+    let (runtime_build_id, digest16) = rejection_fingerprint(paths)?;
+    Some(paths.data_root.join("rejections").join(format!(
+        "{}-{}-{}-derive.txt",
+        payload_id, runtime_build_id, digest16
+    )))
+}
+
+fn read_derivation_rejection(paths: &UpdatePathsData, payload_id: &str) -> Option<String> {
+    let marker = derivation_rejection_marker_path(paths, payload_id)?;
+    if !is_non_symlink_regular_file(&marker) {
+        return None;
+    }
+    let bytes = fs::read(&marker).ok()?;
+    let slice = &bytes[..bytes.len().min(4096)];
+    let text = String::from_utf8_lossy(slice);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn write_rejection_file(marker: &Path, reason: &str) {
     if let Some(parent) = marker.parent() {
         if fs::create_dir_all(parent).is_err() {
             return;
@@ -971,7 +1020,24 @@ fn record_rejection(
     let mut contents = Vec::with_capacity(truncated_len + 1);
     contents.extend_from_slice(&reason.as_bytes()[..truncated_len]);
     contents.push(b'\n');
-    let _ = write_private_trunc_file(&marker, &contents);
+    let _ = write_private_trunc_file(marker, &contents);
+}
+
+fn record_rejection(
+    paths: &UpdatePathsData,
+    candidate: &CandidateData,
+    graphics_backend: i32,
+    reason: &str,
+) {
+    if let Some(marker) = rejection_marker_path(paths, candidate, graphics_backend) {
+        write_rejection_file(&marker, reason);
+    }
+}
+
+fn record_derivation_rejection(paths: &UpdatePathsData, payload_id: &str, reason: &str) {
+    if let Some(marker) = derivation_rejection_marker_path(paths, payload_id) {
+        write_rejection_file(&marker, reason);
+    }
 }
 
 // ============================================================================
@@ -1799,6 +1865,9 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
         downloaded_payload_id = pid;
     }
 
+    let mut cached_verified_staged: Option<CandidateData> = None;
+    let mut cached_derivation_rejected: Option<(CandidateData, String)> = None;
+
     if downloaded.is_valid()
         && latest_version
             .as_ref()
@@ -1808,13 +1877,31 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
             || find_supported_profile(&catalog, &downloaded.version_name, downloaded.version_code)
                 .is_some())
     {
+        let downloaded_exact_supported =
+            find_supported_profile(&catalog, &downloaded.version_name, downloaded.version_code)
+                .is_some();
         let identity = ExpectedIdentityData {
             version_name: downloaded.version_name.clone(),
             version_code: downloaded.version_code,
             exact_build_id: None,
         };
-        if find_staged_candidate(paths, &identity, false).is_valid() {
-            latest_version = Some(downloaded.clone());
+        let staged_meta = find_staged_candidate_metadata(paths, &identity, false);
+        if staged_meta.is_valid() {
+            let cached_reason = if request.startup_preflight
+                && current.is_valid()
+                && !downloaded_exact_supported
+            {
+                read_derivation_rejection(paths, &staged_meta.staged.payload_id)
+            } else {
+                None
+            };
+            if let Some(reason) = cached_reason {
+                latest_version = Some(downloaded.clone());
+                cached_derivation_rejected = Some((staged_meta, reason));
+            } else if verify_payload_internal(&staged_meta.staged.payload_directory).is_ok() {
+                latest_version = Some(downloaded.clone());
+                cached_verified_staged = Some(staged_meta);
+            }
         }
     }
 
@@ -1863,16 +1950,17 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
         return finish(&mut state, result, supported_version_code);
     }
 
-    let native_updater_cache = paths.cache_root.join("downloads/native-updater");
-    remove_stale_workspaces(&native_updater_cache);
-    let workspace = match create_workspace(&native_updater_cache) {
-        Ok(w) => w,
-        Err(err) => {
-            result.error = err;
-            return finish(&mut state, result, supported_version_code);
+    let mut workspace_guard: Option<TempWorkspaceGuard> = None;
+    let ensure_workspace = |guard: &mut Option<TempWorkspaceGuard>| -> Result<PathBuf, String> {
+        if let Some(ref existing) = *guard {
+            return Ok(existing.0.clone());
         }
+        let native_updater_cache = paths.cache_root.join("downloads/native-updater");
+        remove_stale_workspaces(&native_updater_cache);
+        let created = create_workspace(&native_updater_cache)?;
+        *guard = Some(TempWorkspaceGuard(created.clone()));
+        Ok(created)
     };
-    let _workspace_guard = TempWorkspaceGuard(workspace.clone());
 
     let mut blocked = String::new();
     let mut attempt: usize = 0;
@@ -1881,6 +1969,33 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
     for plan in plans {
         let description = plan_description(&plan);
         attempt += 1;
+
+        if request.startup_preflight
+            && current.is_valid()
+            && !plan.exact_supported
+            && !plan.reuse_installed
+        {
+            let fast_rejected = if cached_derivation_rejected
+                .as_ref()
+                .is_some_and(|(cand, _)| candidate_matches_identity(cand, &plan.identity))
+            {
+                cached_derivation_rejected.take()
+            } else {
+                let meta = find_staged_candidate_metadata(paths, &plan.identity, false);
+                if meta.is_valid() {
+                    read_derivation_rejection(paths, &meta.staged.payload_id)
+                        .map(|reason| (meta, reason))
+                } else {
+                    None
+                }
+            };
+            if let Some((rejected_meta, cached_reason)) = fast_rejected {
+                examined.push(rejected_meta.staged.payload_id.clone());
+                blocked = format!("{description} was rejected: {cached_reason}");
+                continue;
+            }
+        }
+
         let mut candidate = if plan.reuse_installed {
             CandidateData {
                 staged: installed.clone(),
@@ -1889,11 +2004,25 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
                 compatibility: installed.compatibility_manifest.clone(),
                 error: String::new(),
             }
+        } else if cached_verified_staged
+            .as_ref()
+            .is_some_and(|cand| candidate_matches_identity(cand, &plan.identity))
+        {
+            let mut reused = cached_verified_staged.take().unwrap();
+            reused.exact_supported = plan.exact_supported;
+            reused
         } else {
             let found = find_staged_candidate(paths, &plan.identity, plan.exact_supported);
             if found.is_valid() {
                 found
             } else {
+                let workspace = match ensure_workspace(&mut workspace_guard) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        result.error = err;
+                        return finish(&mut state, result, supported_version_code);
+                    }
+                };
                 state.save_phase("downloading");
                 download_candidate(
                     backend,
@@ -1932,8 +2061,16 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
         state.save_phase("verifying");
         let mut candidate_error = String::new();
         let mut candidate_rejected = false;
+        let mut derivation_rejected = false;
 
         if !candidate.exact_supported && candidate.profile.as_os_str().is_empty() {
+            let workspace = match ensure_workspace(&mut workspace_guard) {
+                Ok(w) => w,
+                Err(err) => {
+                    result.error = err;
+                    return finish(&mut state, result, supported_version_code);
+                }
+            };
             if let Err((rejected, err)) = derive_candidate_host_abi(
                 backend,
                 paths,
@@ -1946,6 +2083,7 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
                 "Checking latest Roblox compatibility...",
             ) {
                 candidate_rejected = rejected;
+                derivation_rejected = rejected;
                 candidate_error = err;
             }
         }
@@ -1989,6 +2127,9 @@ pub(crate) fn run_update_internal<B: UpdateBackend>(
 
         if candidate_rejected {
             record_rejection(paths, &candidate, request.canary_graphics_backend, &candidate_error);
+            if derivation_rejected {
+                record_derivation_rejection(paths, &candidate.staged.payload_id, &candidate_error);
+            }
         }
         blocked = format!("{description} was rejected: {candidate_error}");
     }
@@ -2419,6 +2560,7 @@ mod tests {
         current: RefCell<CoordinatorStoreResult>,
         latest: ProviderVersionData,
         fail_derive: bool,
+        derive_calls: RefCell<usize>,
         gc_called: RefCell<Option<Vec<String>>>,
     }
 
@@ -2451,9 +2593,10 @@ mod tests {
             _candidate_payload_directory: &Path,
             output_directory: &Path,
         ) -> DerivedHostAbiData {
+            *self.derive_calls.borrow_mut() += 1;
             if self.fail_derive {
                 return DerivedHostAbiData {
-                    error: "derived failure".to_string(),
+                    error: "JNI singleton links have no unique init-array entry".to_string(),
                     ..Default::default()
                 };
             }
@@ -2569,6 +2712,7 @@ mod tests {
                 error: String::new(),
             },
             fail_derive: false,
+            derive_calls: RefCell::new(0),
             gc_called: RefCell::new(None),
         };
         let res = run_update_internal(&paths, &req, &backend);
@@ -2579,5 +2723,182 @@ mod tests {
         assert!(res.message.contains("freed 5 MiB from 1 superseded payload"));
         assert!(data_root.join("update.json").is_file());
         assert!(backend.gc_called.borrow().is_some());
+    }
+
+    #[test]
+    fn startup_preflight_skips_previously_rejected_derivation_candidate() {
+        let tmp = make_temp_dir("derive-reject-cache");
+        let root = &tmp.0;
+        let data_root = root.join("data");
+        let cache_root = root.join("cache");
+        let state_root = root.join("state");
+        let cur_bid = "a".repeat(40);
+        let cand_bid = "c".repeat(40);
+        let cur_pid = format!("200-{cur_bid}");
+        let cand_pid = format!("300-{cand_bid}");
+
+        let compat_path = root.join("compatibility.json");
+        let compat = serde_json::json!({
+            "schema_version": 1,
+            "profiles": [{
+                "status": "supported",
+                "default_allowed": true,
+                "allow_legacy_binary_patches": false,
+                "abi": host_guest_abi(),
+                "version_name": "2.0.0",
+                "version_code": 200,
+                "elf_build_id": cur_bid,
+            }]
+        });
+        fs::write(&compat_path, compat.to_string()).unwrap();
+
+        let refs_dir = root.join("refs");
+        fs::create_dir_all(&refs_dir).unwrap();
+        let ref_sidecar = refs_dir.join("ref.json");
+        fs::write(
+            &ref_sidecar,
+            serde_json::json!({
+                "schema_version": 1,
+                "elf_build_id": cur_bid,
+                "payload_id": cur_pid,
+                "payload_path": format!("payloads/{cur_pid}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cur_dir = data_root.join("payloads").join(&cur_pid);
+        fs::create_dir_all(&cur_dir).unwrap();
+        fs::write(cur_dir.join("libroblox.so"), b"ref-lib").unwrap();
+
+        let cand_dir = data_root.join("payloads").join(&cand_pid);
+        fs::create_dir_all(cand_dir.join("sober_apk")).unwrap();
+        fs::create_dir_all(cand_dir.join("assets/content")).unwrap();
+        fs::write(cand_dir.join("libroblox.so"), b"cand-lib").unwrap();
+        fs::write(cand_dir.join("sober_apk/base.apk"), b"base").unwrap();
+        let split_rel = if cfg!(target_arch = "aarch64") {
+            "sober_apk/split_config.arm64_v8a.apk"
+        } else {
+            "sober_apk/split_config.x86_64.apk"
+        };
+        let split_key = if cfg!(target_arch = "aarch64") {
+            "arm64_v8a_split_apk"
+        } else {
+            "x86_64_split_apk"
+        };
+        fs::write(cand_dir.join(split_rel), b"split").unwrap();
+        fs::write(cand_dir.join("assets/content/a.txt"), b"asset").unwrap();
+        let (asset_tree_sha, asset_count) =
+            crate::hash_asset_tree_dir(&cand_dir.join("assets")).unwrap();
+        let lib_sha =
+            crate::sha256_regular_file_strict(&cand_dir.join("libroblox.so"), None).unwrap();
+        let base_sha =
+            crate::sha256_regular_file_strict(&cand_dir.join("sober_apk/base.apk"), None).unwrap();
+        let split_sha =
+            crate::sha256_regular_file_strict(&cand_dir.join(split_rel), None).unwrap();
+        fs::write(
+            cand_dir.join("roblox_payload.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "package": "com.roblox.client",
+                "version_name": "3.0.0",
+                "version_code": 300,
+                "elf_build_id": cand_bid,
+                "sha256": {
+                    "libroblox": lib_sha,
+                    "base_apk": base_sha,
+                    split_key: split_sha,
+                },
+                "assets": {
+                    "file_count": asset_count,
+                    "sha256_tree": asset_tree_sha,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::write(
+            data_root.join("update.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "latest_downloaded": {
+                    "payload_id": cand_pid,
+                    "version_name": "3.0.0",
+                    "version_code": 300,
+                },
+                "latest_seen": {
+                    "version_name": "3.0.0",
+                    "version_code": 300,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let runtime_binary = fs::read_link("/proc/self/exe").unwrap();
+        let paths = UpdatePathsData {
+            config_file: root.join("config.yaml"),
+            data_root: data_root.clone(),
+            cache_root,
+            state_root,
+            compatibility_manifest: compat_path.clone(),
+            signing_trust_manifest: root.join("trust.json"),
+            host_abi_reference_profile: refs_dir,
+            runtime_binary,
+            runtime_launcher: PathBuf::new(),
+        };
+        let preflight_req = UpdateRequestData {
+            startup_preflight: true,
+            check_latest: true,
+            run_canary: true,
+            download_only: false,
+            force_run_latest: false,
+            canary_graphics_backend: K_CANARY_BACKEND_DIRECT_VULKAN,
+            progress_fd: -1,
+        };
+        let backend = MockBackend {
+            current: RefCell::new(CoordinatorStoreResult {
+                payload_id: cur_pid.clone(),
+                payload_directory: cur_dir,
+                host_abi_profile: ref_sidecar,
+                compatibility_manifest: compat_path.clone(),
+                version_name: "2.0.0".to_string(),
+                version_code: 200,
+                build_id: cur_bid,
+                error: String::new(),
+            }),
+            latest: ProviderVersionData {
+                version_name: "3.0.0".to_string(),
+                version_code: 300,
+                error: String::new(),
+            },
+            fail_derive: true,
+            derive_calls: RefCell::new(0),
+            gc_called: RefCell::new(None),
+        };
+
+        // First startup preflight derives, fails, and caches the derivation rejection.
+        let res1 = run_update_internal(&paths, &preflight_req, &backend);
+        assert!(res1.is_ok(), "unexpected error: {}", res1.error);
+        assert!(res1.stale);
+        assert_eq!(*backend.derive_calls.borrow(), 1);
+        assert!(res1.message.contains("JNI singleton links have no unique init-array entry"));
+
+        // Second startup preflight must fast-skip without re-running derivation.
+        let res2 = run_update_internal(&paths, &preflight_req, &backend);
+        assert!(res2.is_ok(), "unexpected error: {}", res2.error);
+        assert!(res2.stale);
+        assert_eq!(*backend.derive_calls.borrow(), 1);
+        assert!(res2.message.contains("JNI singleton links have no unique init-array entry"));
+
+        // Explicit non-preflight update still re-evaluates derivation.
+        let explicit_req = UpdateRequestData {
+            startup_preflight: false,
+            ..preflight_req
+        };
+        let res3 = run_update_internal(&paths, &explicit_req, &backend);
+        assert!(res3.is_ok(), "unexpected error: {}", res3.error);
+        assert_eq!(*backend.derive_calls.borrow(), 2);
     }
 }

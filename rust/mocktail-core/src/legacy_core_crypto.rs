@@ -1,10 +1,9 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::slice;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 use crate::*;
 
@@ -23,29 +22,33 @@ pub extern "C" fn mocktail_rust_secure_zero(ptr: *mut u8, len: usize) {
 }
 
 pub(crate) fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
 pub(crate) fn sha256_file_hex(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
+    let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 16384];
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0u8; 128 * 1024];
     loop {
-        match reader.read(&mut buffer) {
+        match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buffer[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
     }
-    Some(hex::encode(hasher.finalize()))
+    Some(hex::encode(hasher.finish().as_ref()))
 }
 
 /// Computes the SHA-256 hash of a memory buffer.
