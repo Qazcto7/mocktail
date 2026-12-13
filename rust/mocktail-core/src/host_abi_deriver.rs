@@ -935,8 +935,26 @@ fn find_signature_matches(
     spec: &SignatureSpec,
     allow_multiple_candidates: bool,
 ) -> Result<Vec<SignatureMatch>, String> {
-    let reference_instructions =
+    let decoded_instructions =
         disassembler.decode(reference, spec.reference_rva, spec.instruction_count, 4096)?;
+    // Constructor signatures are short init functions; their nominal
+    // instruction counts can span past the closing `ret` into whatever
+    // function follows in the reference layout, which differs in the
+    // candidate. Truncate constructor signatures at the first return so
+    // the pattern covers exactly the reference function body.
+    let effective_count = if spec.name.starts_with("constructor-") {
+        decoded_instructions
+            .iter()
+            .position(|insn| insn.returns)
+            .map(|index| index + 1)
+            .unwrap_or(spec.instruction_count)
+    } else {
+        spec.instruction_count
+    };
+    let reference_instructions: Vec<Instruction> = decoded_instructions
+        .into_iter()
+        .take(effective_count)
+        .collect();
     let last = reference_instructions
         .last()
         .ok_or_else(|| "cannot decode normalized instruction signature".to_string())?;
@@ -1021,7 +1039,7 @@ fn find_signature_matches(
     for &offset in &matches {
         let match_rva = text.sh_addr + offset as u64;
         let candidate_instructions =
-            disassembler.decode(candidate, match_rva, spec.instruction_count, 4096);
+            disassembler.decode(candidate, match_rva, effective_count, 4096);
         let validated = candidate_instructions.and_then(|insns| {
             validate_semantics(&reference_instructions, &insns, spec)?;
             Ok(insns)
@@ -1721,23 +1739,28 @@ fn singleton_body_rva(
     Ok(mv.address + mv.size as u64)
 }
 
-fn has_singleton_links(instructions: &[Instruction]) -> bool {
+fn singleton_link_delta(instructions: &[Instruction]) -> Option<i64> {
     if instructions.len() != 3
         || instructions[0].mnemonic != "lea"
         || instructions[1].mnemonic != "xchg"
         || instructions[2].mnemonic != "mov"
     {
-        return false;
+        return None;
     }
     let head = rip_targets(&instructions[0]);
     let slot = rip_targets(&instructions[1]);
     let next = rip_targets(&instructions[2]);
-    head.len() == 1
-        && slot.len() == 1
-        && next.len() == 1
-        && slot[0] % 8 == 0
-        && head[0] == slot[0] + 8
-        && next[0] == head[0]
+    if head.len() != 1 || slot.len() != 1 || next.len() != 1 {
+        return None;
+    }
+    if slot[0] % 8 != 0 || next[0] != head[0] {
+        return None;
+    }
+    // The xchg slot sits at a build-dependent offset from the lea head
+    // (8 in older builds, 0x38 in 20836/24086). Require the candidate to
+    // preserve the reference delta instead of hard-coding one layout.
+    let delta = i64::try_from(slot[0]).ok()?.checked_sub(i64::try_from(head[0]).ok()?)?;
+    Some(delta)
 }
 
 fn find_singleton_signature_match(
@@ -1757,7 +1780,13 @@ fn find_singleton_signature_match(
     )?;
     let mut valid = Vec::new();
     for m in matches {
-        if !has_singleton_links(&m.reference) || !has_singleton_links(&m.candidate) {
+        let Some(reference_delta) = singleton_link_delta(&m.reference) else {
+            continue;
+        };
+        let Some(candidate_delta) = singleton_link_delta(&m.candidate) else {
+            continue;
+        };
+        if candidate_delta != reference_delta {
             continue;
         }
         for &entry in candidate_entries {
@@ -2366,7 +2395,7 @@ mod tests {
             },
         ];
         // slot = 0x100e + 0x2ffa = 0x4008, head = 0x4010, next = 0x1015 + 0x2ffb = 0x4010
-        assert!(has_singleton_links(&singleton_insns));
+        assert_eq!(singleton_link_delta(&singleton_insns), Some(-8));
 
         let mut mock = MockDisasm {
             entries: BTreeMap::new(),

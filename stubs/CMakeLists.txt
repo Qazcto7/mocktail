@@ -90,6 +90,16 @@ target_include_directories(stub_log PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
 add_library(stub_mediandk SHARED libmediandk_stub.cc)
 configure_stub(stub_mediandk "libmediandk.so")
+target_include_directories(stub_mediandk PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(stub_mediandk PRIVATE
+  mocktail_core_rust
+  Threads::Threads
+  ${CMAKE_DL_LIBS}
+)
+target_link_options(stub_mediandk PRIVATE
+  -Wl,--gc-sections
+  "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/mediandk.ver"
+)
 
 add_library(stub_openmax SHARED libopensl_stub.cc)
 configure_stub(stub_openmax "libOpenMAXAL.so")

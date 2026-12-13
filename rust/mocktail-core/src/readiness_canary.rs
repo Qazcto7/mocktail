@@ -287,10 +287,19 @@ fn validate_present_evidence(backend: i32, log: &str) -> Result<(), String> {
 
 pub(crate) fn validate_readiness_log_str(backend: i32, log: &str) -> Result<(), String> {
     validate_present_evidence(backend, log)?;
-    const STOPPED_MARKER: &str = "[main] Roblox lifecycle shutdown: Stopped";
-    if !log.contains(STOPPED_MARKER) {
+    // Two clean-shutdown paths print different status names for the same
+    // successful stop: the game-session runtime prints "Stopped", while
+    // the app-lifecycle fallback prints "Completed"/"AlreadyStopped"
+    // (Rust status names for kStopped/kAlreadyStopped). Accept any.
+    const STOPPED_MARKERS: &[&str] = &[
+        "[main] Roblox lifecycle shutdown: Stopped",
+        "[main] Roblox lifecycle shutdown: Completed",
+        "[main] Roblox lifecycle shutdown: AlreadyStopped",
+    ];
+    if !STOPPED_MARKERS.iter().any(|m| log.contains(m)) {
         return Err(format!(
-            "graphics readiness marker is missing: {STOPPED_MARKER}"
+            "graphics readiness marker is missing: {}",
+            STOPPED_MARKERS[0]
         ));
     }
     if backend == K_CANARY_BACKEND_DIRECT_VULKAN

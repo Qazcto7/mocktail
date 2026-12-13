@@ -4976,6 +4976,82 @@ int mocktail_rust_bionic_cond_timedwait(void* cond, void* mutex,
                                         bool use_realtime_clock,
                                         const struct timespec* abstime);
 
+struct MocktailRustMediaFormat;
+struct MocktailRustMediaFormat* mocktail_rust_media_format_new(void);
+void mocktail_rust_media_format_delete(struct MocktailRustMediaFormat* fmt);
+void mocktail_rust_media_format_set_int32(struct MocktailRustMediaFormat* fmt,
+                                          const char* key, int32_t value);
+bool mocktail_rust_media_format_get_int32(
+    const struct MocktailRustMediaFormat* fmt, const char* key,
+    int32_t* out_value);
+void mocktail_rust_media_format_set_int64(struct MocktailRustMediaFormat* fmt,
+                                          const char* key, int64_t value);
+bool mocktail_rust_media_format_get_int64(
+    const struct MocktailRustMediaFormat* fmt, const char* key,
+    int64_t* out_value);
+void mocktail_rust_media_format_set_float(struct MocktailRustMediaFormat* fmt,
+                                          const char* key, float value);
+bool mocktail_rust_media_format_get_float(
+    const struct MocktailRustMediaFormat* fmt, const char* key,
+    float* out_value);
+void mocktail_rust_media_format_set_string(struct MocktailRustMediaFormat* fmt,
+                                           const char* key, const char* value);
+bool mocktail_rust_media_format_get_string(
+    const struct MocktailRustMediaFormat* fmt, const char* key,
+    const char** out_value);
+void mocktail_rust_media_format_set_buffer(struct MocktailRustMediaFormat* fmt,
+                                           const char* key, const void* data,
+                                           size_t size);
+bool mocktail_rust_media_format_get_buffer(
+    const struct MocktailRustMediaFormat* fmt, const char* key, void** out_data,
+    size_t* out_size);
+const char* mocktail_rust_media_format_to_string(
+    struct MocktailRustMediaFormat* fmt);
+
+void* mocktail_rust_media_codec_create_by_name(const char* name);
+void* mocktail_rust_media_codec_create_decoder_by_type(const char* mime_type);
+void* mocktail_rust_media_codec_create_encoder_by_type(const char* mime_type);
+int32_t mocktail_rust_media_codec_delete(void* codec);
+int32_t mocktail_rust_media_codec_configure(
+    void* codec, const struct MocktailRustMediaFormat* format, void* surface,
+    void* crypto, uint32_t flags);
+int32_t mocktail_rust_media_codec_start(void* codec);
+int32_t mocktail_rust_media_codec_stop(void* codec);
+int32_t mocktail_rust_media_codec_flush(void* codec);
+uint8_t* mocktail_rust_media_codec_get_input_buffer(void* codec, size_t idx,
+                                                    size_t* out_size);
+uint8_t* mocktail_rust_media_codec_get_output_buffer(void* codec, size_t idx,
+                                                     size_t* out_size);
+ptrdiff_t mocktail_rust_media_codec_dequeue_input_buffer(void* codec,
+                                                         int64_t timeout_us);
+ptrdiff_t mocktail_rust_media_codec_dequeue_output_buffer(void* codec,
+                                                          void* info,
+                                                          int64_t timeout_us);
+int32_t mocktail_rust_media_codec_queue_input_buffer(
+    void* codec, size_t idx, size_t offset, size_t size, uint64_t time,
+    uint32_t flags);
+int32_t mocktail_rust_media_codec_release_output_buffer(void* codec, size_t idx,
+                                                        bool render);
+struct MocktailRustMediaFormat* mocktail_rust_media_codec_get_output_format(
+    void* codec);
+
+int32_t mocktail_rust_image_reader_new_with_usage(int32_t width, int32_t height,
+                                                  int32_t format,
+                                                  uint64_t usage,
+                                                  int32_t max_images,
+                                                  void** out_reader);
+void mocktail_rust_image_reader_delete(void* reader);
+int32_t mocktail_rust_image_reader_get_window(void* reader, void** out_window);
+int32_t mocktail_rust_image_reader_acquire_next_image(void* reader,
+                                                      void** out_image);
+void mocktail_rust_image_delete(void* image);
+int32_t mocktail_rust_image_get_timestamp(const void* image,
+                                          int64_t* out_timestamp);
+int32_t mocktail_rust_image_get_hardware_buffer(const void* image,
+                                                void** out_buffer);
+void mocktail_rust_hardware_buffer_acquire(void* buffer);
+void mocktail_rust_hardware_buffer_release(void* buffer);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1849,9 +1849,20 @@ fn validate_constructor_policy(
     } else {
         let mut sorted = constructor_indices;
         sorted.sort_unstable();
+        // Role 5 (JNI singleton initializer) may alias role 3's init-array
+        // entry in generations where the singleton initializer occupies
+        // constructor-3's slot (20836/24086): indices[3] == indices[1] with
+        // equal constructor RVAs is legitimate there. Any other duplicate
+        // index is inconsistent.
+        let unexpected_duplicate = (0..4).any(|i| {
+            (i + 1..4).any(|j| {
+                constructor_indices[i] == constructor_indices[j]
+                    && !(i == 1 && j == 3)
+            })
+        });
         if sorted[0] < 2
             || sorted[3] >= init_count
-            || sorted.windows(2).any(|w| w[0] == w[1])
+            || unexpected_duplicate
             || checkpoint != constructor_indices[0]
             || mim_count != 1
             || mim_ranges[0]

@@ -808,7 +808,12 @@ pub(crate) fn resolve_constructors_and_seeds_inner(
         let cand_rva = ctor_cand_rvas[slot_idx];
         let ref_count = reference_init.iter().filter(|&&v| v == reference_rva).count();
         let cand_count = candidate_init.iter().filter(|&&v| v == cand_rva).count();
-        if reference_rva != expected_rva
+        // Role 5 is the JNI singleton in the candidate plan, but in older
+        // reference generations (e.g. 20836) the singleton initializer
+        // occupied a different constructor role, so constructor_rvas["5"]
+        // legitimately differs from jni_singleton_initializer_rva there.
+        // The init-array position/uniqueness checks below still bind it.
+        if (role != 5 && reference_rva != expected_rva)
             || reference_index < 2
             || reference_index >= reference_init.len()
             || reference_init[reference_index] != reference_rva

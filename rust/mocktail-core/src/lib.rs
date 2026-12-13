@@ -38,6 +38,8 @@ pub mod http_transport;
 pub use http_transport::*;
 pub mod input_router;
 pub use input_router::*;
+pub mod mediandk;
+pub use mediandk::*;
 pub mod memory_pressure;
 pub use memory_pressure::*;
 pub mod micup_rpc;

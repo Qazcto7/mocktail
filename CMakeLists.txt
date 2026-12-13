@@ -182,6 +182,7 @@ set(MOCKTAIL_RUST_SOURCES
   "${MOCKTAIL_RUST_CORE_DIR}/src/legacy_policy_bridges.rs"
   "${MOCKTAIL_RUST_CORE_DIR}/src/legacy_runtime_engines.rs"
   "${MOCKTAIL_RUST_CORE_DIR}/src/lib.rs"
+  "${MOCKTAIL_RUST_CORE_DIR}/src/mediandk.rs"
   "${MOCKTAIL_RUST_CORE_DIR}/src/memory_pressure.rs"
   "${MOCKTAIL_RUST_CORE_DIR}/src/micup_rpc.rs"
   "${MOCKTAIL_RUST_CORE_DIR}/src/payload_store.rs"

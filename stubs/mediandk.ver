@@ -1,0 +1,11 @@
+{
+  global:
+    AMEDIAFORMAT_KEY_*;
+    AMediaFormat_*;
+    AMediaCodec_*;
+    AImageReader_*;
+    AImage_*;
+    AHardwareBuffer_*;
+  local:
+    *;
+};
